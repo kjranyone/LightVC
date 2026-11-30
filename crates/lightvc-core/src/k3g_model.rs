@@ -138,11 +138,74 @@ impl Anchor {
     }
 }
 
-struct Member {
+pub(crate) struct Member {
     m: P30Model,
     envc: bool,
     a: Vec<f32>,
     yo: Vec<f32>,
+}
+
+impl Member {
+    /// 1 フレーム(K3gModel::step の組の 1 つ分)。出力は yo()・演奏は a()。
+    pub(crate) fn step(&mut self, y: &[f32], yc: Option<&[f32]>, v: f32, lf: f32) {
+        self.m.step(K3gModel::code(self.envc, y, yc), v, lf, &mut self.a, &mut self.yo);
+    }
+
+    /// step を束に: 符号の入力(この組が読む y か yc)ys [f][D_Y]・vs・lfs → a_out [f][D_A]・y_out [f][D_Y](1 bit 同じ)。
+    pub(crate) fn step_chunk(&mut self, ys: &[f32], vs: &[f32], lfs: &[f32], a_out: &mut [f32], y_out: &mut [f32]) {
+        self.m.step_chunk(ys, vs, lfs, a_out, y_out);
+        if let Some(n) = vs.len().checked_sub(1) {
+            self.a.copy_from_slice(&a_out[n * D_A..]);
+            self.yo.copy_from_slice(&y_out[n * D_Y..]);
+        }
+    }
+
+    /// 固定の窓の包絡の組(符号の入力が yc)か。
+    pub(crate) fn envc(&self) -> bool {
+        self.envc
+    }
+}
+
+/// 組の出力の平均と錨(K3gModel::step の後半)。組を別のスレッドで回すオフラインの経路が、組と切り離して使う。
+pub(crate) struct Mixer<'a> {
+    anchor: &'a Anchor,
+    c0bg: Option<&'a mut C0Bg>,
+    n: usize,
+}
+
+impl Mixer<'_> {
+    /// yo(i) = 組 i の出力 Y・a0 = 最初の組の演奏。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mix<'y>(&mut self, yo: &dyn Fn(usize) -> &'y [f32], a0: &[f32], y: &[f32], c0_20: Option<f32>, v: f32, open: bool, gate_p: f64, a_out: &mut [f32], y_out: &mut [f32]) {
+        let act_c0 = if let Some(cb) = self.c0bg.as_deref_mut() {
+            cb.since_voiced = if v > 0.5 { 0 } else { cb.since_voiced.saturating_add(1) };
+            let src_c0 = c0_20.unwrap_or(y[0]);
+            let z_src = (src_c0 - cb.m0) / cb.s0;
+            if cb.soft {
+                let w_gp = (((cb.thr_hi - gate_p) / (cb.thr_hi - cb.thr_lo).max(1e-6)).clamp(0.0, 1.0)) as f32;
+                let w_act = if cb.since_voiced <= 6 { 1.0 } else { ((z_src + 1.4) / 0.4).clamp(0.0, 1.0) };
+                let w = cb.lam * w_gp * w_act;
+                (w > 0.0).then_some((w, cb.mt + cb.st * z_src))
+            } else {
+                let act = cb.since_voiced <= 6 || z_src > -1.2;
+                (gate_p < cb.thr && act).then_some((cb.lam, cb.mt + cb.st * z_src))
+            }
+        } else {
+            None
+        };
+        a_out.copy_from_slice(a0);
+        if open {
+            self.anchor.apply(y, y_out);
+            return;
+        }
+        let inv = self.n as f32;
+        for (k, o) in y_out.iter_mut().enumerate() {
+            *o = (0..self.n).map(|i| yo(i)[k]).fold(0.0f32, |s, x| s + x) / inv;
+        }
+        if let Some((lam, d)) = act_c0 {
+            y_out[0] = (1.0 - lam) * y_out[0] + lam * d;
+        }
+    }
 }
 
 /// 組の並列の手順が触る生のポインタ(rank ごとに互いに素な組・Team::run の前後で同期)。
@@ -268,20 +331,31 @@ impl K3gModel {
         if envc { yc.expect("固定の窓の包絡の組には yc が要る") } else { y }
     }
 
-    /// 操作者の登録: y [D_Y][t]・固定の窓の包絡つきの yc [D_Y][t]・有声 [t](チャンネル優先)→ 組ごとの統計と錨の平均。
+    /// 組を別のスレッドで回すための分け: (組・平均と錨)。
+    pub(crate) fn split(&mut self) -> (&mut [Member], Mixer<'_>) {
+        let n = self.ms.len();
+        (&mut self.ms, Mixer { anchor: &self.anchor, c0bg: self.c0bg.as_mut(), n })
+    }
+
+    /// 操作者の登録: y [D_Y][t]・固定の窓の包絡つきの yc [D_Y][t]・有声 [t](チャンネル優先)→ 組ごとの統計と錨の平均。組は互いに独立なので並べて測る(1 bit 同じ)。
     pub fn enroll_operator(&mut self, y: &[f32], yc: Option<&[f32]>, c0_20: Option<&[f32]>, v: &[f32], t: usize) {
-        for mb in self.ms.iter_mut() {
-            mb.m.enroll_operator(Self::code(mb.envc, y, yc), v, t);
-        }
+        std::thread::scope(|sc| {
+            for mb in self.ms.iter_mut() {
+                sc.spawn(move || mb.m.enroll_operator(Self::code(mb.envc, y, yc), v, t));
+            }
+        });
         self.anchor.set_op(y, v, t);
         if let Some(cb) = self.c0bg.as_mut() {
             cb.set_op(c0_20.unwrap_or(&y[..t]), v);
         }
     }
 
-    /// 目標の参照 → 組ごとの (z, 参照の演奏 a_ref [D_A][t])。鍵 = 符号の特徴(envc の組は yc)・z と値 = y。
+    /// 目標の参照 → 組ごとの (z, 参照の演奏 a_ref [D_A][t])。鍵 = 符号の特徴(envc の組は yc)・z と値 = y。組は並べて測る(1 bit 同じ)。
     pub fn enroll_target(&mut self, y: &[f32], yc: Option<&[f32]>, v: &[f32], t: usize) -> Vec<(Vec<f32>, Vec<f32>)> {
-        let out = self.ms.iter_mut().map(|mb| mb.m.enroll_target_keys(y, Self::code(mb.envc, y, yc), v, t)).collect();
+        let out = std::thread::scope(|sc| {
+            let hs: Vec<_> = self.ms.iter_mut().map(|mb| sc.spawn(move || mb.m.enroll_target_keys(y, Self::code(mb.envc, y, yc), v, t))).collect();
+            hs.into_iter().map(|h| h.join().expect("組の登録")).collect()
+        });
         self.anchor.set_tgt(y, v, t);
         if let Some(cb) = self.c0bg.as_mut() {
             cb.set_tgt(y, v, t);
@@ -300,7 +374,7 @@ impl K3gModel {
                 let mb = unsafe { &mut *p.at(i) };
                 #[cfg(test)]
                 crate::prof::slot(i);
-                prof!(member M_ALL, mb.m.step(Self::code(mb.envc, y, yc), v, lf, &mut mb.a, &mut mb.yo));
+                prof!(member M_ALL, mb.step(y, yc, v, lf));
                 i += sz;
             }
         });
@@ -309,34 +383,9 @@ impl K3gModel {
 
     #[allow(clippy::too_many_arguments)]
     fn mix(&mut self, y: &[f32], c0_20: Option<f32>, v: f32, open: bool, gate_p: f64, a_out: &mut [f32], y_out: &mut [f32]) {
-        let act_c0 = if let Some(cb) = self.c0bg.as_mut() {
-            cb.since_voiced = if v > 0.5 { 0 } else { cb.since_voiced.saturating_add(1) };
-            let src_c0 = c0_20.unwrap_or(y[0]);
-            let z_src = (src_c0 - cb.m0) / cb.s0;
-            if cb.soft {
-                let w_gp = (((cb.thr_hi - gate_p) / (cb.thr_hi - cb.thr_lo).max(1e-6)).clamp(0.0, 1.0)) as f32;
-                let w_act = if cb.since_voiced <= 6 { 1.0 } else { ((z_src + 1.4) / 0.4).clamp(0.0, 1.0) };
-                let w = cb.lam * w_gp * w_act;
-                (w > 0.0).then_some((w, cb.mt + cb.st * z_src))
-            } else {
-                let act = cb.since_voiced <= 6 || z_src > -1.2;
-                (gate_p < cb.thr && act).then_some((cb.lam, cb.mt + cb.st * z_src))
-            }
-        } else {
-            None
-        };
-        a_out.copy_from_slice(&self.ms[0].a);
-        if open {
-            self.anchor.apply(y, y_out);
-            return;
-        }
-        let inv = self.ms.len() as f32;
-        for (k, o) in y_out.iter_mut().enumerate() {
-            *o = self.ms.iter().map(|mb| mb.yo[k]).fold(0.0f32, |s, x| s + x) / inv;
-        }
-        if let Some((lam, d)) = act_c0 {
-            y_out[0] = (1.0 - lam) * y_out[0] + lam * d;
-        }
+        let (ms, mut mx) = self.split();
+        let ms: &[Member] = ms;
+        mx.mix(&|i| &ms[i].yo, &ms[0].a, y, c0_20, v, open, gate_p, a_out, y_out);
     }
 }
 

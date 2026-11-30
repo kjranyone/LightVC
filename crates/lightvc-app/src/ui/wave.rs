@@ -18,11 +18,13 @@ const COLS: usize = 160;
 const STEP_S: f32 = 5.0;
 
 /// 鳴らせる音声と、その波形の列(列ごとのピーク・0〜1)。
+/// 音は出力装置の標本化周波数にして持つ(同じなら元のまま・違えば帯域制限つきで 1 回だけ変換・鳴らすたびに変換しない)。
 pub struct Wave {
     pub path: Option<PathBuf>,
     pub peaks: Vec<f32>,
     pub secs: f32,
-    pub samples44: Arc<Vec<f32>>,
+    pub audio: Arc<Vec<f32>>,
+    pub sr: u32,
 }
 
 impl Wave {
@@ -33,7 +35,12 @@ impl Wave {
         peaks.resize(COLS, 0.0);
         let top = peaks.iter().fold(0f32, |a, &v| a.max(v)).max(1e-4);
         peaks.iter_mut().for_each(|v| *v = (*v / top).sqrt());
-        Self { path, peaks, secs, samples44: Arc::new(audio_playback::resample_linear(x, sr)) }
+        let out = audio_playback::output_rate();
+        let (audio, sr) = match audio_playback::resample(x, sr, out) {
+            Ok(v) => (v, out),
+            Err(_) => (x.to_vec(), sr),
+        };
+        Self { path, peaks, secs, audio: Arc::new(audio), sr }
     }
 
     pub fn load(path: PathBuf) -> anyhow::Result<Self> {
@@ -68,7 +75,7 @@ impl LightVcUi {
         let Some(wave) = wave else { return };
         match player.as_ref().filter(|p| p.is_playing()) {
             Some(p) => p.seek(frac),
-            None => *player = AudioPlayer::play_from(wave.samples44.to_vec(), frac).ok(),
+            None => *player = AudioPlayer::play_from(wave.audio.clone(), wave.sr, frac).ok(),
         }
         cx.notify();
     }
@@ -83,7 +90,7 @@ impl LightVcUi {
             }
             last => {
                 let from = last.map(|p| p.progress()).filter(|&f| f < 0.999).unwrap_or(0.0);
-                *player = AudioPlayer::play_from(wave.samples44.to_vec(), from).ok();
+                *player = AudioPlayer::play_from(wave.audio.clone(), wave.sr, from).ok();
             }
         }
         cx.notify();

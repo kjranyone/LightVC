@@ -21,6 +21,7 @@ lightvc-app gui
 - `--target`: 目標の声の参照（計 20 秒以上・複数可・48 kHz）。架空の声か、本人の同意がある声だけを使う
 - 同梱のボイスプリセット: `voices/` に架空の声 30 人（女性 15・男性 15・Irodori-TTS で生成）があり、GUI の「ボイス」に最初から出ます。実在の人物の録音は使っていません。CLI では `--target voices/imouto.flac` のように指定できます。作り直すときは `tools/make_voice_presets.ps1`（要 `sttts-say` と ffmpeg）
 - `--semitones`: 固定の半音（−12〜+12 の整数。負は `--semitones=-5`）
+- ファイル変換（`snv` と GUI）は、リアルタイムと同じ計算を流れ作業で回す（門・前段・組・描画器を別々のスレッドに分け、組の重みは 32 フレームずつまとめて読む）。出力はリアルタイムで変換した音と 1 bit 同じで、経路の遅れ（15 ms）を落として入力と時刻を揃える
 - 部品の書き出しは既定で `results/snv_p126_gate_export`・`results/snv_p126_k3g16kv_export`・`results/snv_p123_s/export_20k`（`--front` / `--model` / `--voc` で変える。配布物では `models/front_gate`・`models/k3g`・`models/rvoc3hi`）
 
 CLAP / VST3 プラグインは `cargo run -p lightvc-xtask -- bundle` で作る。エディタの Model / Enrollment に書き出しの場所と登録の WAV を入れて Load する。

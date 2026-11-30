@@ -33,6 +33,23 @@ fn pin_perf_inner(driver: bool) {
     let _ = smt;
 }
 
+/// まとめて回す重い計算(ファイル変換の流れ作業・登録の解析)のスレッドを P コアへ置く。MMCSS には入れない(リアルタイムの音声のスレッドと GUI を押しのけない)。
+pub fn pin_current_for_batch() {
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if DONE.with(|d| d.replace(true)) {
+        return;
+    }
+    if cfg().0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    pin_linux(cfg().1);
+    #[cfg(target_os = "windows")]
+    win::pin_batch(cfg().1);
+}
+
 /// GUI などの重くないスレッドを E コアへ置く(音声のスレッドの P コアを奪わない)。混成でない機械では何もしない。
 pub fn pin_current_to_efficiency() {
     thread_local! {
@@ -209,6 +226,12 @@ mod win {
     fn driver_core_on() -> bool {
         static V: OnceLock<bool> = OnceLock::new();
         *V.get_or_init(|| std::env::var_os("LVC_DRIVER_CORE").is_some())
+    }
+
+    pub(super) fn pin_batch(smt: bool) {
+        if let Some(p) = plan() {
+            apply(if smt { &p.perf_smt } else { &p.perf_core });
+        }
     }
 
     pub(super) fn pin_eff() {

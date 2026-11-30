@@ -1,7 +1,8 @@
 //! オフライン変換の実行部(GUI のファイル変換から別スレッドで呼ぶ)。
 //!
 //! 段: 読み込み → 話し手と目標の声を測る(登録)→ 変換。画面は [`Job`] から進み具合と残り時間を読み、中止もできる。
-//! 登録の段は途中の進み具合が取れないので、前回の速さ(音声 1 秒あたりの所要秒)から見積もる。
+//! 登録は全ての発話の前段を並べて通し(SnvStream::enroll)、変換は門・前段・組・描画器を別々のスレッドで流れ作業にする(SnvStream::offline)。どちらもリアルタイムと 1 bit 同じ。
+//! 進み具合は前段を通したフレーム数と変換したフレーム数を数える。登録の最後の模型の登録と変換の初めは、前回の速さ(音声 1 秒あたりの所要秒)から見積もる。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,8 +12,6 @@ use std::time::Instant;
 use lightvc_core::snv_stream::SnvStream;
 
 use crate::state::AppState;
-
-const HOP: usize = SnvStream::BLOCK;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Stage {
@@ -40,7 +39,7 @@ pub struct Rates {
 
 impl Default for Rates {
     fn default() -> Self {
-        Self { measure: 0.5, convert: 0.5 }
+        Self { measure: 0.2, convert: 0.5 }
     }
 }
 
@@ -54,7 +53,7 @@ struct Info {
     measured_s: Option<f32>,
 }
 
-/// 1 回のファイル変換の進み具合(画面と変換の糸で共有)。
+/// 1 回のファイル変換の進み具合(画面と変換の糸で共有)。done / total は今の段のフレーム数。
 pub struct Job {
     started: Instant,
     rates: Rates,
@@ -93,11 +92,13 @@ impl Job {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    fn set_stage(&self, stage: Stage) {
+    fn set_stage(&self, stage: Stage, total: usize) {
         let mut i = self.info.lock().unwrap();
         if stage == Stage::Converting {
             i.measured_s = Some(i.stage_started.elapsed().as_secs_f32());
         }
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
         i.stage = stage;
         i.stage_started = Instant::now();
     }
@@ -108,17 +109,21 @@ impl Job {
         let in_stage = i.stage_started.elapsed().as_secs_f32();
         let measure_est = (i.source_s + i.target_s) * self.rates.measure;
         let convert_est = i.source_s * self.rates.convert;
+        let (done, total) = (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed).max(1));
+        // 段の中の残り: 数えたフレームの進みから(数え始めの 3 % までと数え終えた後は前回の速さから)。
+        let left_in = |est: f32| -> f32 {
+            let a = done as f32 / total as f32;
+            if (0.03..1.0).contains(&a) { in_stage / a * (1.0 - a) } else { (est - in_stage).max(0.5) }
+        };
         let (frac, remaining_s) = match i.stage {
             Stage::Loading => (0.0, None),
             Stage::Measuring => {
-                let left = (measure_est - in_stage).max(0.5);
-                let total = in_stage + left + convert_est;
-                ((in_stage / total).min(0.95), Some(left + convert_est))
+                let left = left_in(measure_est);
+                ((in_stage / (in_stage + left + convert_est)).min(0.95), Some(left + convert_est))
             }
             Stage::Converting => {
-                let (done, total) = (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed).max(1));
                 let measured = i.measured_s.unwrap_or(0.0);
-                let left = if done > 0 { in_stage / done as f32 * (total - done) as f32 } else { convert_est };
+                let left = left_in(convert_est);
                 ((measured + in_stage) / (measured + in_stage + left).max(1e-3), Some(left))
             }
         };
@@ -134,31 +139,12 @@ impl Job {
     }
 }
 
-/// 240 サンプルずつ流し、経路の遅れ(latency_samples)を落として入力と時刻を揃える。中止されたら None。
-fn convert(stream: &mut SnvStream, x: &[f32], job: &Job) -> Option<Vec<f32>> {
-    let lat = stream.latency_samples();
-    let n = (x.len() + lat).div_ceil(HOP);
-    let mut xin = x.to_vec();
-    xin.resize(n * HOP, 0.0);
-    let mut y = vec![0f32; n * HOP];
-    job.total.store(n, Ordering::Relaxed);
-    for (k, (xi, yi)) in xin.as_chunks::<HOP>().0.iter().zip(y.as_chunks_mut::<HOP>().0.iter_mut()).enumerate() {
-        if k % 64 == 0 {
-            if job.cancelled() {
-                return None;
-            }
-            job.done.store(k, Ordering::Relaxed);
-        }
-        stream.process_block(xi, yi);
-    }
-    job.done.store(n, Ordering::Relaxed);
-    y.drain(..lat);
-    y.truncate(x.len());
+/// 尖頭値を 0.99 の内側に収める(保存の 16 / 32 bit と再生で割れない)。
+pub fn limit_peak(y: &mut [f32]) {
     let pk = y.iter().fold(0f32, |a, v| a.max(v.abs()));
     if pk > 0.99 {
         y.iter_mut().for_each(|v| *v *= 0.99 / pk);
     }
-    Some(y)
 }
 
 /// 変換元の話し手は操作者とは限らないので、話し手の特徴は変換元そのものから測る(リアルタイムの話者登録は使わない)。
@@ -166,18 +152,24 @@ pub fn run_offline_conversion(state: Arc<Mutex<AppState>>, job: Arc<Job>, source
     let cfg = state.lock().unwrap().settings.clone();
     let result = (|| -> anyhow::Result<Option<Vec<f32>>> {
         let x = crate::state::load_48k(&source)?;
-        let target_s = crate::state::load_48k(&reference).map(|t| t.len() as f32 / 48_000.0).unwrap_or(0.0);
+        let tg = crate::state::load_48k(&reference)?;
         {
             let mut i = job.info.lock().unwrap();
-            (i.source_s, i.target_s) = (x.len() as f32 / 48_000.0, target_s);
+            (i.source_s, i.target_s) = (x.len() as f32 / 48_000.0, tg.len() as f32 / 48_000.0);
         }
-        job.set_stage(Stage::Measuring);
-        let mut stream = crate::state::build_stream_with(&cfg, std::slice::from_ref(&x), &[reference])?;
+        let mut stream = crate::state::open_stream(&cfg)?;
+        let (op, tgs): (&[&[f32]], &[&[f32]]) = (&[&x], &[&tg]);
+        job.set_stage(Stage::Measuring, SnvStream::enroll_frames(op, tgs));
+        stream.enroll(op, tgs, Some(&job.done))?;
         if job.cancelled() {
             return Ok(None);
         }
-        job.set_stage(Stage::Converting);
-        Ok(convert(&mut stream, &x, &job))
+        job.set_stage(Stage::Converting, stream.offline_frames(x.len()));
+        let mut y = stream.offline(&x, &job.done, &job.cancel);
+        if let Some(y) = y.as_mut() {
+            limit_peak(y);
+        }
+        Ok(y)
     })();
 
     let mut s = state.lock().unwrap();

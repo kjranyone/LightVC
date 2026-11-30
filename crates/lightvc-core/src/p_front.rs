@@ -139,8 +139,6 @@ impl DpV4 {
 
 struct V4State {
     hann_w: Vec<f64>,
-    w8: Vec<f64>,
-    w4: Vec<f64>,
     dp_net: DpV4,
     dp_voc: DpV4,
     ext_prev: f64,
@@ -205,10 +203,7 @@ pub struct PFront {
     hold_n: usize,
     v4: Option<V4State>,
     rn: Randn,
-    re: Vec<f64>,
-    im: Vec<f64>,
-    re2: Vec<f64>,
-    im2: Vec<f64>,
+    scr: Scr,
     hann_s: Vec<f64>,
     hann_p: Vec<f64>,
 }
@@ -261,8 +256,6 @@ impl PFront {
         let l_lp = if is_v4 { l_seg + PRE_V4 } else { l_seg };
         let v4 = is_v4.then(|| V4State {
             hann_w: hann_sym(l_seg / DEC_V4),
-            w8: vec![0.0; l_seg],
-            w4: vec![0.0; l_seg],
             dp_net: DpV4::new(),
             dp_voc: DpV4::new(),
             ext_prev: 0.0,
@@ -285,7 +278,7 @@ impl PFront {
         Ok(Self {
             fbr, sq: vec![0.0; NB_CT], fb, dct: ts.get("dct")?.0, nm, hb, b: arr("butter_b")?, a: arr("butter_a")?, z: [0.0; 4],
             raw: vec![0.0; RING], lp: vec![0.0; l_lp], w_yin, l_seg, env_cap, tau_uv_hz, t: 0, prev: [f64::INFINITY; K + 2], prev_lf: [0.0; K + 2], hold_n: 0,
-            v4, rn: Randn::new(), re: vec![0.0; NFFT_X], im: vec![0.0; NFFT_X], re2: vec![0.0; NFFT_X], im2: vec![0.0; NFFT_X],
+            v4, rn: Randn::new(), scr: Scr::new(l_seg),
             hann_s: hann_sym(NFFT_S), hann_p: hann_sym(NFFT_P),
         })
     }
@@ -300,21 +293,20 @@ impl PFront {
         y
     }
 
-    fn filtered(&mut self, m: &[f64]) -> Vec<f64> {
-        let l_seg = self.l_seg;
-        let off = self.lp.len() - l_seg;
+    fn filtered(lp: &[f64], l_seg: usize, m: &[f64], s: &mut Scr) -> Vec<f64> {
+        let off = lp.len() - l_seg;
         for i in 0..NFFT_X {
-            self.re[i] = if i < l_seg { self.lp[off + i] } else { 0.0 };
-            self.im[i] = 0.0;
+            s.re[i] = if i < l_seg { lp[off + i] } else { 0.0 };
+            s.im[i] = 0.0;
         }
-        fft(&mut self.re, &mut self.im);
+        fft(&mut s.re, &mut s.im);
         for k in 0..NFFT_X {
             let g = grid(m, NFFT_X / 2 + 1, if k <= NFFT_X / 2 { k } else { NFFT_X - k });
-            self.re[k] *= g;
-            self.im[k] = -(self.im[k] * g);
+            s.re[k] *= g;
+            s.im[k] = -(s.im[k] * g);
         }
-        fft(&mut self.re, &mut self.im);
-        (0..l_seg).map(|i| self.re[i] / NFFT_X as f64).collect()
+        fft(&mut s.re, &mut s.im);
+        (0..l_seg).map(|i| s.re[i] / NFFT_X as f64).collect()
     }
 
     fn cmndf_slice(s: &[f64], w_yin: usize, clean_dc: bool, re: &mut [f64], im: &mut [f64], re2: &mut [f64], im2: &mut [f64]) -> (Vec<f64>, f64) {
@@ -355,12 +347,12 @@ impl PFront {
         (dn, e_ref / w_yin as f64)
     }
 
-    fn cmndf(&mut self, m: Option<&[f64]>, clean_dc: bool) -> (Vec<f64>, f64) {
-        let sm = m.map(|m| self.filtered(m));
+    fn cmndf(&self, lp: &[f64], m: Option<&[f64]>, clean_dc: bool, sc: &mut Scr) -> (Vec<f64>, f64) {
+        let sm = m.map(|m| Self::filtered(lp, self.l_seg, m, sc));
         let (l_seg, w_yin) = (self.l_seg, self.w_yin);
-        let off = self.lp.len() - l_seg;
-        let s = sm.as_deref().unwrap_or(&self.lp[off..]);
-        Self::cmndf_slice(s, w_yin, clean_dc, &mut self.re, &mut self.im, &mut self.re2, &mut self.im2)
+        let off = lp.len() - l_seg;
+        let s = sm.as_deref().unwrap_or(&lp[off..]);
+        Self::cmndf_slice(s, w_yin, clean_dc, &mut sc.re, &mut sc.im, &mut sc.re2, &mut sc.im2)
     }
 
     fn candidates(dn: &[f64]) -> ([f64; K], [f64; K]) {
@@ -392,12 +384,12 @@ impl PFront {
     }
 
     /// 1 kHz 未満のパワーの比(snv_p0_front.lowband・左寄せの Hann 4096・m があればパワーに補間した m²)。
-    fn lowband(&mut self, m: Option<&[f64]>) -> f64 {
+    fn lowband(&self, raw: &[f64], m: Option<&[f64]>, sc: &mut Scr) -> f64 {
         for i in 0..NFFT_S {
-            self.re[i] = self.raw[RING - NFFT_S + i] * self.hann_s[i];
-            self.im[i] = 0.0;
+            sc.re[i] = raw[RING - NFFT_S + i] * self.hann_s[i];
+            sc.im[i] = 0.0;
         }
-        fft(&mut self.re, &mut self.im);
+        fft(&mut sc.re, &mut sc.im);
         let k = (LB_HZ / (SR / NFFT_S as f64)) as usize;
         let p = |i: usize, re: &[f64], im: &[f64]| {
             let v = re[i] * re[i] + im[i] * im[i];
@@ -406,8 +398,8 @@ impl PFront {
                 v * (g * g)
             })
         };
-        let lo: f64 = (1..k).map(|i| p(i, &self.re, &self.im)).sum();
-        let all: f64 = (1..NB_S).map(|i| p(i, &self.re, &self.im)).sum();
+        let lo: f64 = (1..k).map(|i| p(i, &sc.re, &sc.im)).sum();
+        let all: f64 = (1..NB_S).map(|i| p(i, &sc.re, &sc.im)).sum();
         lo / (all + 1e-20)
     }
 
@@ -475,14 +467,14 @@ impl PFront {
         (f0, best)
     }
 
-    fn envelope(&mut self, f0: f32, g: Option<&[f64]>) -> [f32; 25] {
+    fn envelope(&mut self, raw: &[f64], f0: f32, g: Option<&[f64]>) -> [f32; 25] {
         let end = ((self.t + 1) * HOP) as f64;
         let t0 = 1.0 / if f0 > 0.0 { f0 as f64 } else { self.tau_uv_hz };
         let capped = f0 > 0.0 && 1.5 * t0 > self.env_cap;
         let tau = ((self.t * HOP) as f64).min(end - 2.0 - if capped { (self.env_cap * SR).ceil() } else { (1.5 * t0 * SR).ceil() });
         let pos = (tau - (end - RING as f64)) / SR;
         let f0_ct = if f0 <= 0.0 { 0.0 } else if capped { 1.5 / self.env_cap } else { f0 as f64 };
-        let sp = cheaptrick_frame(&self.raw, f0_ct, pos, &mut self.rn, &mut self.re[..NFFT_CT], &mut self.im[..NFFT_CT]);
+        let sp = cheaptrick_frame(raw, f0_ct, pos, &mut self.rn, &mut self.scr.re[..NFFT_CT], &mut self.scr.im[..NFFT_CT]);
         let nm = self.nm;
         for (q, &p) in self.sq.iter_mut().zip(sp.iter()) {
             *q = p.sqrt();
@@ -503,13 +495,13 @@ impl PFront {
     }
 
     /// 左寄せの Hann 2048 のパワー [NB_P](snv_p0_front.power_p)。
-    fn power_p(&mut self) -> Vec<f64> {
+    fn power_p(&self, raw: &[f64], sc: &mut Scr) -> Vec<f64> {
         for i in 0..NFFT_P {
-            self.re[i] = self.raw[RING - NFFT_P + i] * self.hann_p[i];
-            self.im[i] = 0.0;
+            sc.re[i] = raw[RING - NFFT_P + i] * self.hann_p[i];
+            sc.im[i] = 0.0;
         }
-        fft(&mut self.re[..NFFT_P], &mut self.im[..NFFT_P]);
-        (0..NB_P).map(|i| self.re[i] * self.re[i] + self.im[i] * self.im[i]).collect()
+        fft(&mut sc.re[..NFFT_P], &mut sc.im[..NFFT_P]);
+        (0..NB_P).map(|i| sc.re[i] * sc.re[i] + sc.im[i] * sc.im[i]).collect()
     }
 
     /// 包絡の mel の帯の利得 √((m² ⊙ P)·fb / P·fb)(帯のパワーが 0 なら 1)。
@@ -553,15 +545,16 @@ impl PFront {
         r
     }
 
-    fn v4_step(&mut self, raw_dn: &[f64], raw_ms: f64, lb_u: f64) -> (f32, f32, f32) {
+    /// v4_dual の 1 フレームのうち窓だけで決まる部分(LPC の残差・2 本の CMNDF・候補)。
+    fn v4_pre(&self, raw: &[f64], lp: &[f64], raw_dn: Vec<f64>, raw_ms: f64, lb_u: f64, sc: &mut Scr) -> V4Pre {
         let l_seg = self.l_seg;
-        let ms_fb = self.raw[RING - W_YIN_V4..RING].iter().map(|&v| v * v).sum::<f64>() / W_YIN_V4 as f64;
+        let ms_fb = raw[RING - W_YIN_V4..RING].iter().map(|&v| v * v).sum::<f64>() / W_YIN_V4 as f64;
         {
-            let v4 = self.v4.as_mut().unwrap();
+            let v4 = self.v4.as_ref().unwrap();
             let n_d = v4.hann_w.len();
             let mut d = vec![0.0; n_d];
             for (i, w) in v4.hann_w.iter().enumerate() {
-                d[i] = self.lp[PRE_V4 + i * DEC_V4] * w;
+                d[i] = lp[PRE_V4 + i * DEC_V4] * w;
             }
             let mut r = [0.0; 9];
             for k in 0..=8 {
@@ -587,22 +580,22 @@ impl PFront {
             }
             let a4 = solve_linear(t4, b4);
             for m in 0..l_seg {
-                let mut s8 = self.lp[PRE_V4 + m];
+                let mut s8 = lp[PRE_V4 + m];
                 let mut s4 = s8;
                 for (k, &ak) in a8.iter().enumerate() {
-                    s8 += ak * self.lp[PRE_V4 + m - DEC_V4 * (k + 1)];
+                    s8 += ak * lp[PRE_V4 + m - DEC_V4 * (k + 1)];
                 }
                 for (k, &ak) in a4.iter().enumerate() {
-                    s4 += ak * self.lp[PRE_V4 + m - DEC_V4 * (k + 1)];
+                    s4 += ak * lp[PRE_V4 + m - DEC_V4 * (k + 1)];
                 }
-                v4.w8[m] = s8;
-                v4.w4[m] = s4;
+                sc.w8[m] = s8;
+                sc.w4[m] = s4;
             }
         }
         let (dn8, dn4) = {
-            let v4 = self.v4.as_ref().unwrap();
-            let (dn8, _) = Self::cmndf_slice(&v4.w8, W_YIN_V4, true, &mut self.re, &mut self.im, &mut self.re2, &mut self.im2);
-            let (dn4, _) = Self::cmndf_slice(&v4.w4, W_YIN_V4, true, &mut self.re, &mut self.im, &mut self.re2, &mut self.im2);
+            let Scr { re, im, re2, im2, w8, w4 } = sc;
+            let (dn8, _) = Self::cmndf_slice(w8, W_YIN_V4, true, re, im, re2, im2);
+            let (dn4, _) = Self::cmndf_slice(w4, W_YIN_V4, true, re, im, re2, im2);
             (dn8, dn4)
         };
         let mut mu = [0.0; TS_HI_V4];
@@ -637,9 +630,15 @@ impl PFront {
         }
         let (fv_c, cv_c) = Self::candidates_with(&dn_v, 0.70, 0.05);
         let ms_voc = raw_ms.max(0.25 * ms_fb);
+        V4Pre { raw_dn, dn8, fn_c, cn_c, ms_net, fv_c, cv_c, ms_voc, lb_u }
+    }
 
+    /// v4_dual の 1 フレームの状態を持つ部分(2 本の DP と外挿)。
+    fn v4_post(&mut self, p: &V4Pre) -> (f32, f32, f32) {
+        let V4Pre { raw_dn, dn8, fn_c, cn_c, ms_net, fv_c, cv_c, ms_voc, lb_u } = p;
+        let (raw_dn, dn8, ms_net, ms_voc, lb_u) = (&raw_dn[..], &dn8[..], *ms_net, *ms_voc, *lb_u);
         let v4 = self.v4.as_mut().unwrap();
-        let (mut f_net, mut b_net) = v4.dp_net.step(&fn_c, &cn_c, ms_net, lb_u, 1e-7, 0.50, 0.50, 0.40, 0.45, 0.22);
+        let (mut f_net, mut b_net) = v4.dp_net.step(fn_c, cn_c, ms_net, lb_u, 1e-7, 0.50, 0.50, 0.40, 0.45, 0.22);
         if f_net > 0.0 {
             v4.ext_prev = f_net as f64;
             v4.ext_n = 0;
@@ -690,7 +689,7 @@ impl PFront {
             v4.ext_prev = 0.0;
             v4.ext_n = 0;
         }
-        let (f_voc, _) = v4.dp_voc.step(&fv_c, &cv_c, ms_voc, lb_u, 1e-9, 0.65, 0.50, 0.45, 0.38, 0.25);
+        let (f_voc, _) = v4.dp_voc.step(fv_c, cv_c, ms_voc, lb_u, 1e-9, 0.65, 0.50, 0.45, 0.38, 0.25);
         (f_net, f_voc, b_net)
     }
 
@@ -710,41 +709,143 @@ impl PFront {
                 self.lp.push(y);
             }
         });
+        let mut sc = std::mem::take(&mut self.scr);
+        let st = self.stat(&self.raw, &self.lp, m, &mut sc);
+        self.scr = sc;
+        let raw = std::mem::take(&mut self.raw);
+        let fr = self.finish(&raw, st, m.is_some());
+        self.raw = raw;
+        fr
+    }
+
+    /// 束の f フレーム(x [f·HOP]・フレームごとの重み ms)→ PFrame [f]。窓だけで決まる部分(CMNDF・低域・LPC の残差・パワー・帯の利得)を workers 個のスレッドで並べ、
+    /// 状態を持つ部分(DP・外挿・包絡の乱数と時刻)を順に回す(process_block_masked を順に回すのと 1 bit 同じ・ファイル変換と登録の解析)。
+    pub fn process_chunk(&mut self, x: &[f32], ms: &[Option<&[f64]>], workers: usize) -> Vec<PFrame> {
+        let f = ms.len();
+        assert_eq!(x.len(), f * HOP, "ブロックは HOP サンプル");
+        assert!(ms.iter().all(|m| m.is_none_or(|m| m.len() == NB_P)), "重みは NB_P 本");
+        let (mut raw, mut lp) = (std::mem::take(&mut self.raw), std::mem::take(&mut self.lp));
+        let (n_raw, n_lp) = (raw.len(), lp.len());
+        raw.extend(x.iter().map(|&v| v as f64));
+        for &v in x {
+            let y = self.lowpass(v as f64);
+            lp.push(y);
+        }
+        let win = |j: usize| (&raw[(j + 1) * HOP..(j + 1) * HOP + n_raw], &lp[(j + 1) * HOP..(j + 1) * HOP + n_lp]);
+        let per = f.div_ceil(workers.max(1)).max(1);
+        let this = &*self;
+        let stats: Vec<Stat> = std::thread::scope(|scope| {
+            let hs: Vec<_> = (0..f)
+                .step_by(per)
+                .map(|j0| {
+                    scope.spawn(move || {
+                        crate::affinity::pin_current_for_batch();
+                        let mut sc = Scr::new(this.l_seg);
+                        (j0..(j0 + per).min(f))
+                            .map(|j| {
+                                let (r, l) = win(j);
+                                this.stat(r, l, ms[j], &mut sc)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().expect("前段の窓の計算")).collect()
+        });
+        let out = stats.into_iter().enumerate().map(|(j, st)| self.finish(win(j).0, st, ms[j].is_some())).collect();
+        raw.drain(..f * HOP);
+        lp.drain(..f * HOP);
+        (self.raw, self.lp) = (raw, lp);
+        out
+    }
+
+    /// 1 フレームのうち窓(raw [RING]・lp [l_lp])と重みだけで決まる部分。
+    fn stat(&self, raw: &[f64], lp: &[f64], m: Option<&[f64]>, sc: &mut Scr) -> Stat {
         let mf = m.filter(|m| m.iter().any(|&v| v < 1.0));
         let clean_main = self.v4.is_some() && m.is_none();
-        let (dn, ms) = prof!(F_CMNDF, self.cmndf(mf, clean_main));
+        let (dn, ms) = prof!(F_CMNDF, self.cmndf(lp, mf, clean_main, sc));
         let (f, c) = prof!(F_DP, Self::candidates(&dn));
-        let lb = prof!(F_LOWBAND, self.lowband(mf));
-        let (fm, bm) = prof!(F_DP, self.dp_step(&f, &c, ms, lb));
-        let (f0, f0_voc, ap) = if self.v4.is_some() {
+        let lb = prof!(F_LOWBAND, self.lowband(raw, mf, sc));
+        let v4 = self.v4.is_some().then(|| {
             let (raw_dn, raw_ms, lb_u) = if !clean_main {
-                let (rd, rm) = prof!(F_CMNDF, self.cmndf(None, true));
-                let lu = if mf.is_some() { prof!(F_LOWBAND, self.lowband(None)) } else { lb };
+                let (rd, rm) = prof!(F_CMNDF, self.cmndf(lp, None, true, sc));
+                let lu = if mf.is_some() { prof!(F_LOWBAND, self.lowband(raw, None, sc)) } else { lb };
                 (rd, rm, lu)
             } else {
                 (dn, ms, lb)
             };
-            let (fn_u, fv_u, bn_u) = prof!(F_DP, self.v4_step(&raw_dn, raw_ms, lb_u));
-            if m.is_some() { (fm, fm, bm) } else { (fn_u, fv_u, bn_u) }
-        } else {
-            (fm, fm, bm)
+            prof!(F_DP, self.v4_pre(raw, lp, raw_dn, raw_ms, lb_u, sc))
+        });
+        let pw = prof!(F_POWER, self.power_p(raw, sc));
+        let pg = m.map(|m| {
+            prof!(F_PER, {
+                let pm: Vec<f64> = pw.iter().zip(m).map(|(&p, &w)| p * (w * w)).collect();
+                let g = self.band_gain(&pw, &pm);
+                (pm, g)
+            })
+        });
+        Stat { f, c, ms, lb, v4, pw, pg }
+    }
+
+    /// 1 フレームの状態を持つ部分(DP・外挿・包絡・時刻)。
+    fn finish(&mut self, raw: &[f64], st: Stat, masked: bool) -> PFrame {
+        let (fm, bm) = prof!(F_DP, self.dp_step(&st.f, &st.c, st.ms, st.lb));
+        let (f0, f0_voc, ap) = match &st.v4 {
+            Some(p) => {
+                let (fn_u, fv_u, bn_u) = prof!(F_DP, self.v4_post(p));
+                if masked { (fm, fm, bm) } else { (fn_u, fv_u, bn_u) }
+            }
+            None => (fm, fm, bm),
         };
         let f_ep = if f0_voc <= 0.0 && f0 > 0.0 { f0 } else { f0_voc };
-        let pw = prof!(F_POWER, self.power_p());
-        let (env, per) = match m {
-            None => (prof!(F_ENV, self.envelope(f_ep, None)), prof!(F_PER, self.periodicity(f_ep, &pw))),
-            Some(m) => {
-                let (pm, g) = prof!(F_PER, {
-                    let pm: Vec<f64> = pw.iter().zip(m).map(|(&p, &w)| p * (w * w)).collect();
-                    let g = self.band_gain(&pw, &pm);
-                    (pm, g)
-                });
-                (prof!(F_ENV, self.envelope(f_ep, Some(&g))), prof!(F_PER, self.periodicity(f_ep, &pm)))
-            }
+        let (env, per) = match &st.pg {
+            None => (prof!(F_ENV, self.envelope(raw, f_ep, None)), prof!(F_PER, self.periodicity(f_ep, &st.pw))),
+            Some((pm, g)) => (prof!(F_ENV, self.envelope(raw, f_ep, Some(g))), prof!(F_PER, self.periodicity(f_ep, pm))),
         };
         self.t += 1;
         PFrame { f0, f0_voc, ap, env, per }
     }
+}
+
+/// 前段の作業の場所(FFT と LPC の残差・並べるスレッドごとに 1 つ)。
+#[derive(Default)]
+struct Scr {
+    re: Vec<f64>,
+    im: Vec<f64>,
+    re2: Vec<f64>,
+    im2: Vec<f64>,
+    w8: Vec<f64>,
+    w4: Vec<f64>,
+}
+
+impl Scr {
+    fn new(l_seg: usize) -> Self {
+        Self { re: vec![0.0; NFFT_X], im: vec![0.0; NFFT_X], re2: vec![0.0; NFFT_X], im2: vec![0.0; NFFT_X], w8: vec![0.0; l_seg], w4: vec![0.0; l_seg] }
+    }
+}
+
+/// v4_dual の窓だけで決まる部分の結果。
+struct V4Pre {
+    raw_dn: Vec<f64>,
+    dn8: Vec<f64>,
+    fn_c: [f64; K],
+    cn_c: [f64; K],
+    ms_net: f64,
+    fv_c: [f64; K],
+    cv_c: [f64; K],
+    ms_voc: f64,
+    lb_u: f64,
+}
+
+/// 1 フレームの窓だけで決まる部分の結果。
+struct Stat {
+    f: [f64; K],
+    c: [f64; K],
+    ms: f64,
+    lb: f64,
+    v4: Option<V4Pre>,
+    pw: Vec<f64>,
+    pg: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 #[cfg(test)]

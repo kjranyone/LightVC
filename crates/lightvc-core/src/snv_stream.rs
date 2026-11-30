@@ -9,6 +9,9 @@
 //! 描画器の界面の包絡の平滑(段 P95 step e・既定は入): 描画器 rvoc3hi は包絡の行をフレーム方向に平滑した条件で学習した(manifest の const.env_smooth)。同じ重みの因果の 3 点の平滑を、描画器に渡す包絡の 25 行に掛ける(模型に渡す値は変えない)。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
@@ -136,6 +139,197 @@ impl Model {
     }
 }
 
+/// 描画器の側(模型の出力 Y → 包絡の平滑 → 励起 → 描画器 → 出力の番)。オフラインの流れ作業では模型と別のスレッドで回す。
+struct Render {
+    exc: Excite,
+    voc: RVoc,
+    cond: Vec<f32>,
+    e: Vec<f32>,
+    noise: Option<(Vec<f32>, usize)>,
+    copy: bool,
+    guard: Option<OutGuard>,
+    esm: f32,
+    esm_on: bool,
+    eh: Option<[[f32; D_ENV]; 2]>,
+    ek: Option<([f32; 4], [[f32; D_ENV]; 3])>,
+    ek0: Option<([f32; 4], [f32; 3])>,
+    e1e: Option<(f32, f32, Option<f32>)>,
+    c0x: Option<(f32, Option<(f32, f32)>)>,
+}
+
+impl Render {
+    /// 1 ブロック: 入力 x・前段のフレーム fr・源の Y・模型の出力 Y(写しの描画では書き換える)・有声・C に渡した高さ lfk・半音 k → out [HOP]。
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, x: &[f32], fr: &PFrame, y: &[f32], yo: &mut [f32], v: f32, lfk: f32, k: f32, out: &mut [f32]) {
+        let (f0_r, v_r, lfk_r) = if self.copy {
+            yo[..D_ENV].copy_from_slice(&y[..D_ENV]);
+            let vv = if fr.f0_voc > 0.0 { 1.0 } else { 0.0 };
+            for j in 0..4 {
+                yo[D_ENV + j] = fr.per[j].clamp(0.0, 1.5) * vv;
+            }
+            let lfv = if vv > 0.0 { (fr.f0_voc.max(1.0) / 200.0).ln() } else { 0.0 };
+            (fr.f0_voc, vv, lfv + k * LN2_12 * vv)
+        } else {
+            (fr.f0, v, lfk)
+        };
+        self.cond[..D_ENV].copy_from_slice(&yo[..D_ENV]);
+        if let Some((w, h)) = self.ek.as_mut() {
+            let cur: [f32; D_ENV] = std::array::from_fn(|j| yo[j]);
+            for j in 0..D_ENV {
+                self.cond[j] = w[0] * cur[j] + w[1] * h[2][j] + w[2] * h[1][j] + w[3] * h[0][j];
+            }
+            *h = [h[1], h[2], cur];
+        } else if self.esm_on && self.esm > 0.0 {
+            let cur: [f32; D_ENV] = std::array::from_fn(|j| yo[j]);
+            let [e2, e1] = self.eh.unwrap_or([cur; 2]);
+            for j in 0..D_ENV {
+                self.cond[j] = self.esm * e2[j] + (1.0 - 2.0 * self.esm) * e1[j] + self.esm * cur[j];
+            }
+            self.eh = Some([e1, cur]);
+        }
+        if let Some((b, st)) = self.c0x.as_mut() {
+            let (lo, ls) = st.unwrap_or((yo[0], y[0]));
+            let (lo, ls) = (lo + *b * (yo[0] - lo), ls + *b * (y[0] - ls));
+            self.cond[0] = lo + y[0] - ls;
+            *st = Some((lo, ls));
+        }
+        if let Some((a0, th, st)) = self.e1e.as_mut() {
+            let cur = yo[0];
+            let prev = st.unwrap_or(cur);
+            let d = cur - prev;
+            let o = prev + (*a0 + d.abs() / *th).min(1.0) * d;
+            self.cond[0] = o;
+            *st = Some(o);
+        }
+        if let Some((w, h)) = self.ek0.as_mut() {
+            let cur = yo[0];
+            self.cond[0] = w[0] * cur + w[1] * h[2] + w[2] * h[1] + w[3] * h[0];
+            *h = [h[1], h[2], cur];
+        }
+        self.cond[25] = lfk_r;
+        self.cond[26] = v_r;
+        for j in 0..4 {
+            self.cond[27 + j] = yo[25 + j].clamp(0.0, 1.5) * v_r;
+        }
+        let f0k = if f0_r > 0.0 { f0_r * (k / 12.0).exp2() } else { 0.0 };
+        prof!(EXC, self.exc.block(f0k, &mut self.e));
+        if let Some((nz, i)) = self.noise.as_mut() {
+            self.e[HOP..].copy_from_slice(&nz[*i..*i + HOP]);
+            *i += HOP;
+        }
+        prof!(VOC, self.voc.process_block(&self.cond, &self.e, out));
+        if let Some(g) = self.guard.as_mut() {
+            g.process(x, out);
+        }
+    }
+}
+
+/// 登録の発話を前段に通す道具(前段の書き出し・固定の窓の包絡の初めの状態)。スレッドをまたいで共有する。
+#[derive(Clone, Copy)]
+struct Prep<'a> {
+    front_dir: &'a Path,
+    target_v4: bool,
+    fix: Option<&'a FixEnv>,
+    fix20: Option<&'a FixEnv>,
+}
+
+/// 流れ作業で 1 度に渡すフレームの数。
+const CHUNK: usize = 32;
+/// 流れ作業の段のあいだに貯める束の数。
+const DEPTH: usize = 8;
+/// 前段の窓だけで決まる部分を並べるスレッドの数(門ありの登録の解析・それ以外 = 目標の参照の解析とファイル変換の前段)。
+const FRONT_WORKERS_GATED: usize = 4;
+const FRONT_WORKERS: usize = 2;
+
+impl Prep<'_> {
+    /// 発話の波形(48 kHz)を新しい前段(gated = 門も新しく通す)に通した特徴。固定の窓の包絡は門に依らず元の波形から(発話ごとに新しい流し)。
+    /// 門は別のスレッドで先に回し、重みを束で前段へ渡す(どちらも同じ順に同じ計算 = 1 スレッドと 1 bit 同じ)。done に通したフレーム数を足す。
+    fn analyze(self, pcm: &[f32], gated: bool, done: Option<&AtomicUsize>) -> Result<Utt> {
+        let mut fr = if gated || self.target_v4 { PFront::load(self.front_dir)? } else { PFront::load_plain(self.front_dir)? };
+        let gt = if gated { Gate::load(self.front_dir)? } else { None };
+        let mut fx = self.fix.map(FixEnv::fresh);
+        let mut fx20 = if gated { self.fix20.map(FixEnv::fresh) } else { None };
+        let t = pcm.len() / HOP;
+        let (mut y, mut v) = (vec![0.0f32; D_Y * t], vec![0.0f32; t]);
+        let mut yc = fx.as_ref().map(|_| vec![0.0f32; D_Y * t]);
+        let mut c0_20 = fx20.as_ref().map(|_| vec![0.0f32; t]);
+        let (mut yy, mut yk) = (vec![0.0f32; D_Y], vec![0.0f32; D_Y]);
+        let cs = c0_sil();
+        let blk = |tt: usize| &pcm[tt * HOP..(tt + 1) * HOP];
+        std::thread::scope(|sc| {
+            let (tx, rx) = sync_channel::<Vec<Option<Vec<f64>>>>(DEPTH);
+            let has_gate = gt.is_some();
+            if let Some(mut g) = gt {
+                sc.spawn(move || {
+                    crate::affinity::pin_current_for_batch();
+                    for c0 in (0..t).step_by(CHUNK) {
+                        let ms = (c0..(c0 + CHUNK).min(t)).map(|tt| g.step(blk(tt)).map(<[f64]>::to_vec)).collect();
+                        if tx.send(ms).is_err() {
+                            return;
+                        }
+                    }
+                });
+            } else {
+                drop(tx);
+            }
+            let mut masks = rx.into_iter();
+            let workers = if gated { FRONT_WORKERS_GATED } else { FRONT_WORKERS };
+            for c0 in (0..t).step_by(CHUNK) {
+                let end = (c0 + CHUNK).min(t);
+                let ms = if has_gate { masks.next().unwrap_or_default() } else { vec![None; end - c0] };
+                let mr: Vec<Option<&[f64]>> = ms.iter().map(|m| m.as_deref()).collect();
+                let frs = fr.process_chunk(&pcm[c0 * HOP..end * HOP], &mr, workers);
+                for (tt, f) in (c0..end).zip(&frs) {
+                    let b = blk(tt);
+                    v[tt] = to_y(f, &mut yy).0;
+                    for c in 0..D_Y {
+                        y[c * t + tt] = yy[c];
+                    }
+                    if let (Some(fx), Some(yc)) = (fx.as_mut(), yc.as_mut()) {
+                        to_yc(&fx.step(b), &yy, &mut yk);
+                        for c in 0..D_Y {
+                            yc[c * t + tt] = yk[c];
+                        }
+                    }
+                    if let (Some(fx20), Some(c20)) = (fx20.as_mut(), c0_20.as_mut()) {
+                        c20[tt] = (fx20.step(b)[0] - cs) / 10.0;
+                    }
+                }
+                if let Some(d) = done {
+                    d.fetch_add(end - c0, Ordering::Relaxed);
+                }
+            }
+        });
+        Ok(Utt { y, yc, c0_20, v, t })
+    }
+
+    /// 操作者(門あり)と目標の参照(門なし)の全ての発話を並べて前段に通す(発話ごとに 1 スレッド・結果は発話の順)。
+    fn analyze_all(self, operator: &[&[f32]], target: &[&[f32]], done: Option<&AtomicUsize>) -> Result<(Vec<Utt>, Vec<Utt>)> {
+        std::thread::scope(|sc| {
+            let run = move |u: &'_ [f32], gated: bool| {
+                crate::affinity::pin_current_for_batch();
+                self.analyze(u, gated, done)
+            };
+            let ho: Vec<_> = operator.iter().map(|u| sc.spawn(move || run(u, true))).collect();
+            let ht: Vec<_> = target.iter().map(|u| sc.spawn(move || run(u, false))).collect();
+            let join = |hs: Vec<std::thread::ScopedJoinHandle<'_, Result<Utt>>>| hs.into_iter().map(|h| h.join().expect("前段の解析")).collect::<Result<Vec<_>>>();
+            Ok((join(ho)?, join(ht)?))
+        })
+    }
+}
+
+/// オフラインの流れ作業で前段から模型と描画器へ渡す 1 フレーム。
+struct Feat {
+    fr: PFrame,
+    y: [f32; D_Y],
+    yc: [f32; D_Y],
+    c0_20: Option<f32>,
+    v: f32,
+    lfk: f32,
+    open: bool,
+    gate_p: f64,
+}
+
 pub struct SnvStream {
     front_dir: PathBuf,
     target_v4: bool,
@@ -144,27 +338,14 @@ pub struct SnvStream {
     fix: Option<FixEnv>,
     fix20: Option<FixEnv>,
     model: Model,
-    exc: Excite,
-    voc: RVoc,
+    r: Render,
     voc_delay: usize,
     k: f32,
     y: Vec<f32>,
     yc: Vec<f32>,
     a: Vec<f32>,
     yo: Vec<f32>,
-    cond: Vec<f32>,
-    e: Vec<f32>,
-    noise: Option<(Vec<f32>, usize)>,
-    copy: bool,
-    guard: Option<OutGuard>,
     prog: [f32; 2],
-    esm: f32,
-    esm_on: bool,
-    eh: Option<[[f32; D_ENV]; 2]>,
-    ek: Option<([f32; 4], [[f32; D_ENV]; 3])>,
-    ek0: Option<([f32; 4], [f32; 3])>,
-    e1e: Option<(f32, f32, Option<f32>)>,
-    c0x: Option<(f32, Option<(f32, f32)>)>,
 }
 
 impl SnvStream {
@@ -185,9 +366,12 @@ impl SnvStream {
         let target_v4 = m_man.get("cfg").and_then(|g| g.get("target_v4")).and_then(|v| v.as_bool()).unwrap_or(false);
         let model = Model::load(model)?;
         let (fix, fix20) = (model.fixenv(), model.fix20());
+        let r = Render {
+            exc, voc: RVoc::load(voc)?, cond: vec![0.0; D_COND], e: vec![0.0; 2 * HOP], noise: None, copy: false, guard: Some(OutGuard::default()), esm, esm_on: true, eh: None, ek: None, ek0: None, e1e: None, c0x: None,
+        };
         Ok(Self {
-            front_dir: front.to_path_buf(), target_v4, front: PFront::load(front)?, gate: Gate::load(front)?, fix, fix20, model, exc, voc: RVoc::load(voc)?, voc_delay, k: 0.0,
-            y: vec![0.0; D_Y], yc: vec![0.0; D_Y], a: vec![0.0; D_A], yo: vec![0.0; D_Y], cond: vec![0.0; D_COND], e: vec![0.0; 2 * HOP], noise: None, copy: false, guard: Some(OutGuard::default()), prog: [P_NOMINAL; 2], esm, esm_on: true, eh: None, ek: None, ek0: None, e1e: None, c0x: None,
+            front_dir: front.to_path_buf(), target_v4, front: PFront::load(front)?, gate: Gate::load(front)?, fix, fix20, model, r, voc_delay, k: 0.0,
+            y: vec![0.0; D_Y], yc: vec![0.0; D_Y], a: vec![0.0; D_A], yo: vec![0.0; D_Y], prog: [P_NOMINAL; 2],
         })
     }
 
@@ -198,7 +382,7 @@ impl SnvStream {
     /// 模型の網(P11 = E / C・p30 = C)を n スレッドに分け(n = 1・2・4・K3G は組を min(n, 組の数) スレッドに分ける)、描画器の最も重い残差ブロックをワーカーへ移す。
     pub fn enable_parallel(&mut self, n: usize) {
         self.model.enable_parallel(n);
-        self.voc.enable_parallel();
+        self.r.voc.enable_parallel();
         if let (true, Some(g)) = (n >= 2, self.gate.as_mut()) {
             g.enable_parallel();
         }
@@ -228,37 +412,8 @@ impl SnvStream {
         self.k = k.clamp(Self::SEMITONES_MIN, Self::SEMITONES_MAX);
     }
 
-    /// 発話の波形(48 kHz)を新しい前段(gated = 門も新しく通す)に通した特徴。固定の窓の包絡は門に依らず元の波形から(発話ごとに新しい流し)。
-    fn analyze(&self, pcm: &[f32], gated: bool) -> Result<Utt> {
-        let mut fr = if gated || self.target_v4 { PFront::load(&self.front_dir)? } else { PFront::load_plain(&self.front_dir)? };
-        let mut gt = if gated { Gate::load(&self.front_dir)? } else { None };
-        let mut fx = self.fix.as_ref().map(FixEnv::fresh);
-        let mut fx20 = if gated { self.fix20.as_ref().map(FixEnv::fresh) } else { None };
-        let t = pcm.len() / HOP;
-        let (mut y, mut v) = (vec![0.0f32; D_Y * t], vec![0.0f32; t]);
-        let mut yc = fx.as_ref().map(|_| vec![0.0f32; D_Y * t]);
-        let mut c0_20 = fx20.as_ref().map(|_| vec![0.0f32; t]);
-        let (mut yy, mut yk) = (vec![0.0f32; D_Y], vec![0.0f32; D_Y]);
-        let cs = c0_sil();
-        for tt in 0..t {
-            let blk = &pcm[tt * HOP..(tt + 1) * HOP];
-            let m = gt.as_mut().and_then(|g| g.step(blk));
-            let f = fr.process_block_masked(blk, m);
-            v[tt] = to_y(&f, &mut yy).0;
-            for c in 0..D_Y {
-                y[c * t + tt] = yy[c];
-            }
-            if let (Some(fx), Some(yc)) = (fx.as_mut(), yc.as_mut()) {
-                to_yc(&fx.step(blk), &yy, &mut yk);
-                for c in 0..D_Y {
-                    yc[c * t + tt] = yk[c];
-                }
-            }
-            if let (Some(fx20), Some(c20)) = (fx20.as_mut(), c0_20.as_mut()) {
-                c20[tt] = (fx20.step(blk)[0] - cs) / 10.0;
-            }
-        }
-        Ok(Utt { y, yc, c0_20, v, t })
+    fn prep(&self) -> Prep<'_> {
+        Prep { front_dir: &self.front_dir, target_v4: self.target_v4, fix: self.fix.as_ref(), fix20: self.fix20.as_ref() }
     }
 
     fn concat(parts: &[Utt]) -> Utt {
@@ -279,74 +434,96 @@ impl SnvStream {
         Utt { y: cat(&|p| &p.y), yc, c0_20, v: parts.iter().flat_map(|p| p.v.iter().copied()).collect(), t }
     }
 
-    /// 操作者の登録(発話の波形の組・48 kHz・門のある前段なら門も通す)。
-    pub fn enroll_operator(&mut self, utts: &[&[f32]]) -> Result<()> {
-        let parts = utts.iter().map(|u| self.analyze(u, true)).collect::<Result<Vec<_>>>()?;
-        self.model.enroll_operator(&Self::concat(&parts));
+    fn set_operator(&mut self, parts: &[Utt], utts: &[&[f32]]) {
+        self.model.enroll_operator(&Self::concat(parts));
         self.prog[0] = speech_level(utts, HOP);
         self.reset_guard();
+    }
+
+    fn set_target(&mut self, parts: &[Utt], utts: &[&[f32]]) {
+        self.model.enroll_target(&Self::concat(parts));
+        self.prog[1] = speech_level(utts, HOP);
+        self.reset_guard();
+    }
+
+    /// 操作者の登録(発話の波形の組・48 kHz・門のある前段なら門も通す)。
+    pub fn enroll_operator(&mut self, utts: &[&[f32]]) -> Result<()> {
+        let (parts, _) = self.prep().analyze_all(utts, &[], None)?;
+        self.set_operator(&parts, utts);
         Ok(())
     }
 
     /// 目標の参照(発話の波形の組・48 kHz・前段 v3 のまま)。
     pub fn enroll_target(&mut self, utts: &[&[f32]]) -> Result<()> {
-        let parts = utts.iter().map(|u| self.analyze(u, false)).collect::<Result<Vec<_>>>()?;
-        self.model.enroll_target(&Self::concat(&parts));
-        self.prog[1] = speech_level(utts, HOP);
-        self.reset_guard();
+        let (_, parts) = self.prep().analyze_all(&[], utts, None)?;
+        self.set_target(&parts, utts);
         Ok(())
+    }
+
+    /// 操作者の登録と目標の参照をまとめて(全ての発話の前段を並べて通す・enroll_operator → enroll_target と 1 bit 同じ)。
+    /// done に前段を通したフレーム数を足す(全体 = enroll_frames)。
+    pub fn enroll(&mut self, operator: &[&[f32]], target: &[&[f32]], done: Option<&AtomicUsize>) -> Result<()> {
+        let (ops, tgs) = self.prep().analyze_all(operator, target, done)?;
+        self.set_operator(&ops, operator);
+        self.set_target(&tgs, target);
+        Ok(())
+    }
+
+    /// enroll の done が数えるフレームの全体。
+    pub fn enroll_frames(operator: &[&[f32]], target: &[&[f32]]) -> usize {
+        operator.iter().chain(target).map(|u| u.len() / HOP).sum()
     }
 
     /// 出力の番(out_guard・既定は入)。切ると出力は描画器の波形そのまま(PyTorch との一致検査はこちら)。
     pub fn set_guard(&mut self, on: bool) {
-        self.guard = on.then(|| OutGuard::new(self.prog[0], self.prog[1]));
+        self.r.guard = on.then(|| OutGuard::new(self.prog[0], self.prog[1]));
     }
 
     /// 描画器の界面の包絡の平滑(既定は入・描画器の manifest の const.env_smooth = w・包絡の 25 行にフレーム t−2・t−1・t の重み w・1 − 2w・w = snv_p1_eval.smooth_env)を入れる・切る。切るのは、平滑なしで書いた古い fixture との一致検査だけ。
     pub fn set_env_smooth(&mut self, on: bool) {
-        self.esm_on = on;
-        self.eh = None;
+        self.r.esm_on = on;
+        self.r.eh = None;
     }
 
     /// 描画器の manifest の包絡の平滑の重み w(0 = 平滑なしで学習した描画器)。
     /// 診断(段 P96): 界面の平滑をフレーム t・t−1・t−2・t−3 の重みで差し替える。製品の経路は使わない。
     pub fn set_env_kernel(&mut self, w: Option<[f32; 4]>) {
-        self.ek = w.map(|w| (w, [[0.0; D_ENV]; 3]));
+        self.r.ek = w.map(|w| (w, [[0.0; D_ENV]; 3]));
     }
 
     /// 診断(段 P97 step d): 包絡の 0 行目(音量 c0)だけ、界面の平滑を別の重み(t・t−1・t−2・t−3)に差し替える。製品の経路は使わない。
     pub fn set_env_kernel0(&mut self, w: Option<[f32; 4]>) {
-        self.ek0 = w.map(|w| (w, [0.0; 3]));
+        self.r.ek0 = w.map(|w| (w, [0.0; 3]));
     }
 
     /// 診断(段 P97 step e): 包絡の 0 行目(音量 c0)だけ、動きの大きさに応じる 1 次の平滑(係数 = min(1, a0 + |差| / θ))に差し替える。製品の経路は使わない。
     pub fn set_env_adaptive0(&mut self, p: Option<(f32, f32)>) {
-        self.e1e = p.map(|(a0, th)| (a0, th, None));
+        self.r.e1e = p.map(|(a0, th)| (a0, th, None));
     }
 
     /// 診断(段 P97 step f): 描画器へ渡す音量 c0 = 模型の出力の c0 の遅い成分(時定数 tau フレームの 1 次の走行平均)+ 源の c0 の速い成分(源の c0 − その走行平均)。製品の経路は使わない。
     pub fn set_c0_from_source(&mut self, tau: Option<f32>) {
-        self.c0x = tau.map(|t| (1.0 - (-1.0 / t).exp(), None));
+        self.r.c0x = tau.map(|t| (1.0 - (-1.0 / t).exp(), None));
     }
 
     pub fn env_smooth(&self) -> f32 {
-        self.esm
+        self.r.esm
     }
 
     fn reset_guard(&mut self) {
-        if let Some(g) = self.guard.as_mut() {
+        if let Some(g) = self.r.guard.as_mut() {
             g.set_program(self.prog[0], self.prog[1]);
         }
     }
 
     /// 直前のブロックの出力の番の値(OutGuard::last・番が切なら None)。
     pub fn last_guard(&self) -> Option<[f32; 5]> {
-        self.guard.as_ref().map(OutGuard::last)
+        self.r.guard.as_ref().map(OutGuard::last)
     }
 
     /// 励起の雑音を外から与える(一致検査だけ・[n] を順に使う)。
     pub fn set_noise_fixture(&mut self, v: Vec<f32>) {
-        self.noise = Some((v, 0));
+        self.r.noise = Some((v, 0));
     }
 
     /// 入力 [HOP] → 出力 [HOP](未来の入力を見ない)。出力 RVoc の時間 = 入力 − DELAY。
@@ -367,71 +544,154 @@ impl SnvStream {
         let c0_20 = self.fix20.as_mut().map(|f| (f.step(x)[0] - c0_sil()) / 10.0);
         let yc = self.fix.is_some().then_some(self.yc.as_slice());
         prof!(MODEL, self.model.step(&self.y, yc, c0_20, v, lfk, open, gate_p, &mut self.a, &mut self.yo));
-        let (f0_r, v_r, lfk_r) = if self.copy {
-            self.yo[..D_ENV].copy_from_slice(&self.y[..D_ENV]);
-            let vv = if fr.f0_voc > 0.0 { 1.0 } else { 0.0 };
-            for k in 0..4 {
-                self.yo[D_ENV + k] = fr.per[k].clamp(0.0, 1.5) * vv;
-            }
-            let lfv = if vv > 0.0 { (fr.f0_voc.max(1.0) / 200.0).ln() } else { 0.0 };
-            (fr.f0_voc, vv, lfv + self.k * LN2_12 * vv)
+        self.r.run(x, &fr, &self.y, &mut self.yo, v, lfk, self.k, out);
+    }
+
+    /// offline の done が数えるフレーム(ブロック)の全体(入力 len サンプル + 経路の遅れ)。
+    pub fn offline_frames(&self, len: usize) -> usize {
+        (len + self.latency_samples()).div_ceil(HOP)
+    }
+
+    /// ファイル変換: 入力の全体 → 入力と時刻を揃えた出力(長さ = x.len()・経路の遅れの分は後ろに無音を足して流し、頭を落とす)。
+    /// process_block を順に回すのと 1 bit 同じ。K3G は 門 → 前段 → 組(組ごとに 1 スレッド)→ 平均と描画器 を別々のスレッドで流れ作業にする
+    /// (段が互いに未来を見ないので、1 ブロックの時間 = 段の和ではなく最も重い段)。done に出したフレーム数を入れ(全体 = offline_frames)、cancel が立てば None。
+    pub fn offline(&mut self, x: &[f32], done: &AtomicUsize, cancel: &AtomicBool) -> Option<Vec<f32>> {
+        let lat = self.latency_samples();
+        let n = self.offline_frames(x.len());
+        let mut xin = x.to_vec();
+        xin.resize(n * HOP, 0.0);
+        let mut y = vec![0f32; n * HOP];
+        let ok = if matches!(self.model, Model::K3g(_)) {
+            self.pipeline(&xin, &mut y, done, cancel)
         } else {
-            (fr.f0, v, lfk)
+            let mut ok = true;
+            for (t, (xi, yi)) in xin.as_chunks::<HOP>().0.iter().zip(y.as_chunks_mut::<HOP>().0.iter_mut()).enumerate() {
+                if t % CHUNK == 0 {
+                    if cancel.load(Ordering::Relaxed) {
+                        ok = false;
+                        break;
+                    }
+                    done.store(t, Ordering::Relaxed);
+                }
+                self.process_block(xi, yi);
+            }
+            ok
         };
-        self.cond[..D_ENV].copy_from_slice(&self.yo[..D_ENV]);
-        if let Some((w, h)) = self.ek.as_mut() {
-            let cur: [f32; D_ENV] = std::array::from_fn(|k| self.yo[k]);
-            for k in 0..D_ENV {
-                self.cond[k] = w[0] * cur[k] + w[1] * h[2][k] + w[2] * h[1][k] + w[3] * h[0][k];
+        if !ok {
+            return None;
+        }
+        done.store(n, Ordering::Relaxed);
+        y.drain(..lat);
+        y.truncate(x.len());
+        Some(y)
+    }
+
+    fn pipeline(&mut self, xin: &[f32], out: &mut [f32], done: &AtomicUsize, cancel: &AtomicBool) -> bool {
+        let n = xin.len() / HOP;
+        let k = self.k;
+        let Self { gate, front, fix, fix20, model, r, .. } = self;
+        let Model::K3g(km) = model else { unreachable!("流れ作業は K3G だけ") };
+        let has_fix = fix.is_some();
+        let (members, mut mixer) = km.split();
+        let blk = |t: usize| &xin[t * HOP..(t + 1) * HOP];
+        crate::affinity::pin_current_for_batch();
+        std::thread::scope(|sc| {
+            let (gtx, grx) = sync_channel::<Vec<(Option<Vec<f64>>, bool, f64)>>(DEPTH);
+            let mut gate = gate.as_mut();
+            sc.spawn(move || {
+                crate::affinity::pin_current_for_batch();
+                for c0 in (0..n).step_by(CHUNK) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let gs = (c0..(c0 + CHUNK).min(n))
+                        .map(|t| match gate.as_deref_mut() {
+                            Some(g) => {
+                                let m = g.step(blk(t)).map(<[f64]>::to_vec);
+                                (m, g.last().1, g.last_prob())
+                            }
+                            None => (None, false, 0.0),
+                        })
+                        .collect();
+                    if gtx.send(gs).is_err() {
+                        return;
+                    }
+                }
+            });
+            let (ftxs, mut frxs): (Vec<_>, Vec<_>) = (0..=members.len()).map(|_| sync_channel::<Arc<Vec<Feat>>>(DEPTH)).unzip();
+            sc.spawn(move || {
+                crate::affinity::pin_current_for_batch();
+                let mut t = 0;
+                for gs in grx {
+                    let mr: Vec<Option<&[f64]>> = gs.iter().map(|g| g.0.as_deref()).collect();
+                    let frs = front.process_chunk(&xin[t * HOP..(t + gs.len()) * HOP], &mr, FRONT_WORKERS);
+                    let fs: Vec<Feat> = gs
+                        .iter()
+                        .zip(frs)
+                        .map(|(&(_, open, gate_p), fr)| {
+                            let x = blk(t);
+                            t += 1;
+                            let mut y = [0.0f32; D_Y];
+                            let (v, lf) = to_y(&fr, &mut y);
+                            let mut yc = [0.0f32; D_Y];
+                            if let Some(f) = fix.as_mut() {
+                                to_yc(&f.step(x), &y, &mut yc);
+                            }
+                            let c0_20 = fix20.as_mut().map(|f| (f.step(x)[0] - c0_sil()) / 10.0);
+                            Feat { fr, y, yc, c0_20, v, lfk: lf + k * LN2_12 * v, open, gate_p }
+                        })
+                        .collect();
+                    let fs = Arc::new(fs);
+                    if ftxs.iter().any(|tx| tx.send(fs.clone()).is_err()) {
+                        return;
+                    }
+                }
+            });
+            let rrx = frxs.remove(0);
+            let mrxs: Vec<_> = members
+                .iter_mut()
+                .zip(frxs)
+                .map(|(mb, rx)| {
+                    let (otx, orx) = sync_channel::<(Vec<f32>, Vec<f32>)>(DEPTH);
+                    sc.spawn(move || {
+                        crate::affinity::pin_current_for_batch();
+                        let envc = mb.envc();
+                        assert!(!envc || has_fix, "固定の窓の包絡の組には yc が要る");
+                        for fs in rx {
+                            let f = fs.len();
+                            let mut ys = Vec::with_capacity(f * D_Y);
+                            for ft in fs.iter() {
+                                ys.extend_from_slice(if envc { &ft.yc } else { &ft.y });
+                            }
+                            let (vs, lfs): (Vec<f32>, Vec<f32>) = fs.iter().map(|ft| (ft.v, ft.lfk)).unzip();
+                            let (mut a, mut yo) = (vec![0.0f32; f * D_A], vec![0.0f32; f * D_Y]);
+                            mb.step_chunk(&ys, &vs, &lfs, &mut a, &mut yo);
+                            if otx.send((yo, a)).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    orx
+                })
+                .collect();
+            let (mut a, mut yo) = (vec![0.0f32; D_A], vec![0.0f32; D_Y]);
+            let mut t = 0;
+            for fs in rrx {
+                let Ok(os) = mrxs.iter().map(|rx| rx.recv()).collect::<Result<Vec<_>, _>>() else { break };
+                for (j, f) in fs.iter().enumerate() {
+                    mixer.mix(&|i| &os[i].0[j * D_Y..(j + 1) * D_Y], &os[0].1[j * D_A..(j + 1) * D_A], &f.y, f.c0_20, f.v, f.open, f.gate_p, &mut a, &mut yo);
+                    r.run(blk(t), &f.fr, &f.y, &mut yo, f.v, f.lfk, k, &mut out[t * HOP..(t + 1) * HOP]);
+                    t += 1;
+                }
+                done.store(t, Ordering::Relaxed);
             }
-            *h = [h[1], h[2], cur];
-        } else if self.esm_on && self.esm > 0.0 {
-            let cur: [f32; D_ENV] = std::array::from_fn(|k| self.yo[k]);
-            let [e2, e1] = self.eh.unwrap_or([cur; 2]);
-            for k in 0..D_ENV {
-                self.cond[k] = self.esm * e2[k] + (1.0 - 2.0 * self.esm) * e1[k] + self.esm * cur[k];
-            }
-            self.eh = Some([e1, cur]);
-        }
-        if let Some((b, st)) = self.c0x.as_mut() {
-            let (lo, ls) = st.unwrap_or((self.yo[0], self.y[0]));
-            let (lo, ls) = (lo + *b * (self.yo[0] - lo), ls + *b * (self.y[0] - ls));
-            self.cond[0] = lo + self.y[0] - ls;
-            *st = Some((lo, ls));
-        }
-        if let Some((a0, th, st)) = self.e1e.as_mut() {
-            let cur = self.yo[0];
-            let prev = st.unwrap_or(cur);
-            let d = cur - prev;
-            let o = prev + (*a0 + d.abs() / *th).min(1.0) * d;
-            self.cond[0] = o;
-            *st = Some(o);
-        }
-        if let Some((w, h)) = self.ek0.as_mut() {
-            let cur = self.yo[0];
-            self.cond[0] = w[0] * cur + w[1] * h[2] + w[2] * h[1] + w[3] * h[0];
-            *h = [h[1], h[2], cur];
-        }
-        self.cond[25] = lfk_r;
-        self.cond[26] = v_r;
-        for k in 0..4 {
-            self.cond[27 + k] = self.yo[25 + k].clamp(0.0, 1.5) * v_r;
-        }
-        let f0k = if f0_r > 0.0 { f0_r * (self.k / 12.0).exp2() } else { 0.0 };
-        prof!(EXC, self.exc.block(f0k, &mut self.e));
-        if let Some((nz, i)) = self.noise.as_mut() {
-            self.e[HOP..].copy_from_slice(&nz[*i..*i + HOP]);
-            *i += HOP;
-        }
-        prof!(VOC, self.voc.process_block(&self.cond, &self.e, out));
-        if let Some(g) = self.guard.as_mut() {
-            g.process(x, out);
-        }
+            t == n
+        })
     }
 
     /// 診断: 模型の出力の代わりに源の Y を描画器へ渡す(写しの描画)。
     pub fn set_copy(&mut self, on: bool) {
-        self.copy = on;
+        self.r.copy = on;
     }
 
     /// 直前のブロックの C の出力 Y [D_Y]。
@@ -441,7 +701,7 @@ impl SnvStream {
 
     /// 直前のブロックの描画器の条件 [D_COND](包絡 25・lf・有声・周期性 4)。
     pub fn last_cond(&self) -> &[f32] {
-        &self.cond
+        &self.r.cond
     }
 
     /// 直前のブロックの源の Y [D_Y]。
@@ -661,6 +921,85 @@ mod tests {
                 eprintln!("並べた経路({}・並列 {par}): 逐次と 1 bit 同じ {same}", fx.display());
                 assert!(same && out.len() == outs[0].1.len(), "{}: 並列 {par} が逐次と違う", fx.display());
             }
+        }
+    }
+
+    /// ファイル変換の流れ作業(SnvStream::offline)とまとめた登録(enroll)が、process_block を順に回す・別々の登録と 1 bit 同じ(逐次・4 並列 × 音楽つき・音楽なし)。中止すると None。
+    #[test]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
+    fn offline_bit_identical() {
+        for fx in ["fixture_stream", "fixture_stream_music"].map(|n| root().join(P126).join(n)) {
+            let Some(sh) = open(&fx) else { continue };
+            let x = rd(&fx.join("src_x.f32"));
+            for par in [0usize, 4] {
+                let mut s = build(&fx, &sh, None);
+                if par > 0 {
+                    s.enable_parallel(par);
+                }
+                let lat = s.latency_samples();
+                let n = s.offline_frames(x.len());
+                let mut xin = x.clone();
+                xin.resize(n * HOP, 0.0);
+                let (mut want, _, _) = run(&mut s, &xin, None);
+                want.drain(..lat);
+                want.truncate(x.len());
+
+                let r = root();
+                let p = |k: &str| r.join(sh[k].as_str().unwrap());
+                let mut s2 = SnvStream::load(&p("front"), &p("model"), &p("voc")).unwrap();
+                s2.set_guard(false);
+                s2.set_env_smooth(sh["env_smooth"].as_f64().unwrap_or(0.0) > 0.0);
+                s2.set_semitones(sh["k"].as_f64().unwrap() as f32);
+                if par > 0 {
+                    s2.enable_parallel(par);
+                }
+                let op = rd(&fx.join("op_x.f32"));
+                let refs: Vec<Vec<f32>> = (0..sh["refs"].as_u64().unwrap()).map(|j| rd(&fx.join(format!("ref{j}_x.f32")))).collect();
+                let refs: Vec<&[f32]> = refs.iter().map(|r| r.as_slice()).collect();
+                let counted = AtomicUsize::new(0);
+                let t0 = std::time::Instant::now();
+                s2.enroll(&[&op], &refs, Some(&counted)).unwrap();
+                let te = t0.elapsed().as_secs_f64();
+                assert_eq!(counted.load(Ordering::Relaxed), SnvStream::enroll_frames(&[&op], &refs));
+                let (done, cancel) = (AtomicUsize::new(0), AtomicBool::new(false));
+                let t0 = std::time::Instant::now();
+                let got = s2.offline(&x, &done, &cancel).expect("中止していない");
+                let tc = t0.elapsed().as_secs_f64();
+                assert_eq!(done.load(Ordering::Relaxed), n);
+                let same = got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+                eprintln!("流れ作業({}・並列 {par}): 1 bit 同じ {same}・登録 {te:.2} s・変換 {tc:.2} s(音声 {:.1} s・RTF {:.3})", fx.display(), x.len() as f64 / 48_000.0, tc / (x.len() as f64 / 48_000.0));
+                assert!(same, "{}: 並列 {par} の流れ作業が逐次と違う", fx.display());
+            }
+            let mut s3 = build(&fx, &sh, None);
+            let (done, cancel) = (AtomicUsize::new(0), AtomicBool::new(true));
+            assert!(s3.offline(&x, &done, &cancel).is_none(), "中止しても結果が出る");
+        }
+    }
+
+    /// ファイル変換の速さ(まとめた登録と流れ作業・4 並列・音楽つき)。時間だけを見る:
+    /// cargo test --release -p lightvc-core bench_offline -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_offline() {
+        let fx = root().join(P126).join("fixture_stream_music");
+        let Some(sh) = open(&fx) else { return };
+        let x = rd(&fx.join("src_x.f32"));
+        let r = root();
+        let p = |k: &str| r.join(sh[k].as_str().unwrap());
+        let op = rd(&fx.join("op_x.f32"));
+        let refs: Vec<Vec<f32>> = (0..sh["refs"].as_u64().unwrap()).map(|j| rd(&fx.join(format!("ref{j}_x.f32")))).collect();
+        let refs: Vec<&[f32]> = refs.iter().map(|r| r.as_slice()).collect();
+        for _ in 0..2 {
+            let mut s = SnvStream::load(&p("front"), &p("model"), &p("voc")).unwrap();
+            s.enable_parallel(4);
+            let t0 = std::time::Instant::now();
+            s.enroll(&[&op], &refs, None).unwrap();
+            let te = t0.elapsed().as_secs_f64();
+            let t0 = std::time::Instant::now();
+            s.offline(&x, &AtomicUsize::new(0), &AtomicBool::new(false)).unwrap();
+            let tc = t0.elapsed().as_secs_f64();
+            let tr: f64 = refs.iter().map(|r| r.len() as f64).sum::<f64>() / 48_000.0;
+            eprintln!("登録 {te:.2} s(操作者 {:.1} s・目標 {tr:.1} s)・変換 {tc:.2} s(音声 {:.1} s・RTF {:.3})", op.len() as f64 / 48_000.0, x.len() as f64 / 48_000.0, tc / (x.len() as f64 / 48_000.0));
         }
     }
 

@@ -10,13 +10,15 @@ use anyhow::{ensure, Context, Result};
 
 use crate::affinity::Team;
 use crate::nvoc::Tensors;
-use crate::p_model::{mv, Lin, Memory, Net, StructEnc, Wm, D_A, D_Y};
+use crate::p_model::{frames1, grow_ring, mv, Lin, Memory, Net, StructEnc, Wm, D_A, D_Y};
 use crate::prof::prof;
 
 const CH: usize = 256;
 const D_XP: usize = 32;
 const PK: usize = 32;
 const DILS: [usize; 6] = [1, 2, 4, 8, 16, 32];
+/// 登録の CPC を束で回すフレーム数。
+const CTX_CHUNK: usize = 64;
 
 /// 環 [R][ci] の時刻 t の行(R = 2 の冪)。
 pub(crate) fn at(len: usize, ci: usize, t: usize) -> Range<usize> {
@@ -71,6 +73,30 @@ impl CConv {
 
     pub(crate) fn one(&self, x: &[f32], out: &mut [f32]) {
         self.w.mv(&[x], Some(&self.b), out);
+    }
+
+    /// 環を、時刻 t から f フレームを束で回せる大きさにする(履歴は保つ)。
+    fn grow(&self, ring: &mut Vec<f32>, t: usize, f: usize) {
+        grow_ring(ring, self.ci, (self.k - 1) * self.d + f, t);
+    }
+
+    /// run を時刻 t0..t0 + f の束に(out [f][co]・1 bit 同じ)。
+    fn run_chunk(&self, ring: &[f32], t0: usize, f: usize, out: &mut [f32]) {
+        let segs: Vec<[&[f32]; 4]> = (0..f)
+            .map(|j| {
+                let mut taps: [&[f32]; 4] = [&[]; 4];
+                for (jj, tp) in taps.iter_mut().enumerate().take(self.k) {
+                    *tp = &ring[at(ring.len(), self.ci, (t0 + j).wrapping_sub((self.k - 1 - jj) * self.d))];
+                }
+                taps
+            })
+            .collect();
+        self.w.mvb(&segs, self.k, Some(&self.b), out);
+    }
+
+    /// one を束に(x [f][ci] → out [f][co])。
+    fn one_chunk(&self, x: &[f32], ci: usize, out: &mut [f32]) {
+        self.w.mvb(&frames1(x, ci), 1, Some(&self.b), out);
     }
 }
 
@@ -176,6 +202,68 @@ impl Cpc {
             }
         }
         self.t += 1;
+    }
+
+    /// step を束の f フレームに(ys [f][D_Y]・vs [f] → c [f][CH])。段ごとに束を回し、重みは段ごとに 1 度だけ読む(1 bit 同じ)。
+    fn run_chunk(&mut self, ys: &[f32], vs: &[f32], c: &mut [f32]) {
+        let (f, t0) = (vs.len(), self.t);
+        self.e1.grow(&mut self.rx, t0, f);
+        self.e2.grow(&mut self.rh, t0, f);
+        for (cv, r) in self.conv.iter().zip(self.rb.iter_mut()) {
+            cv.grow(r, t0, f);
+        }
+        for j in 0..f {
+            let (y, r) = (&ys[j * D_Y..(j + 1) * D_Y], at(self.rx.len(), D_XP, t0 + j));
+            let x = &mut self.rx[r];
+            for (i, xi) in x.iter_mut().enumerate().take(D_Y - 1) {
+                *xi = y[i + 1] / self.sig[i + 1];
+            }
+            x[D_Y - 1] = vs[j];
+            x[D_Y] = self.y0.map_or(0.0, |p| y[0] - p) / self.sig[D_Y];
+            self.y0 = Some(y[0]);
+        }
+        let (mut h, mut z, mut ab, mut g) = (vec![0.0f32; f * CH], vec![0.0f32; f * CH], vec![0.0f32; f * 2 * CH], vec![0.0f32; f * CH]);
+        self.e1.run_chunk(&self.rx, t0, f, &mut h);
+        relu(&mut h);
+        for j in 0..f {
+            let r = at(self.rh.len(), CH, t0 + j);
+            self.rh[r].copy_from_slice(&h[j * CH..(j + 1) * CH]);
+        }
+        self.e2.run_chunk(&self.rh, t0, f, &mut h);
+        relu(&mut h);
+        self.e3.one_chunk(&h, CH, &mut z);
+        for zj in z.as_chunks_mut::<CH>().0 {
+            layer_norm(zj, self.eps);
+        }
+        self.ar_in.one_chunk(&z, CH, &mut h);
+        for j in 0..f {
+            let r = at(self.rb[0].len(), CH, t0 + j);
+            self.rb[0][r].copy_from_slice(&h[j * CH..(j + 1) * CH]);
+        }
+        for i in 0..DILS.len() {
+            self.conv[i].run_chunk(&self.rb[i], t0, f, &mut ab);
+            for (gj, aj) in g.as_chunks_mut::<CH>().0.iter_mut().zip(ab.as_chunks::<{ 2 * CH }>().0) {
+                let (a, b) = aj.split_at(CH);
+                for ((g, a), b) in gj.iter_mut().zip(a).zip(b) {
+                    *g = a.tanh() * (1.0 / (1.0 + (-b).exp()));
+                }
+            }
+            self.out[i].one_chunk(&g, CH, &mut z);
+            for j in 0..f {
+                let r = at(self.rb[i].len(), CH, t0 + j);
+                let zj = &mut z[j * CH..(j + 1) * CH];
+                for (z, h) in zj.iter_mut().zip(&self.rb[i][r]) {
+                    *z += h;
+                }
+                if i + 1 < DILS.len() {
+                    let r = at(self.rb[i + 1].len(), CH, t0 + j);
+                    self.rb[i + 1][r].copy_from_slice(zj);
+                } else {
+                    c[j * CH..(j + 1) * CH].copy_from_slice(zj);
+                }
+            }
+        }
+        self.t += f;
     }
 }
 
@@ -393,12 +481,15 @@ impl P30Model {
     fn ctx_all(&mut self, y: &[f32], v: &[f32], t: usize) -> Vec<f32> {
         self.cpc.reset();
         let mut c = vec![0.0f32; t * CH];
-        let mut yi = vec![0.0f32; D_Y];
-        for (tt, ct) in c.chunks_exact_mut(CH).enumerate() {
-            for (ch, y1) in yi.iter_mut().enumerate() {
-                *y1 = y[ch * t + tt];
+        let mut yi = vec![0.0f32; CTX_CHUNK * D_Y];
+        for t0 in (0..t).step_by(CTX_CHUNK) {
+            let f = CTX_CHUNK.min(t - t0);
+            for j in 0..f {
+                for ch in 0..D_Y {
+                    yi[j * D_Y + ch] = y[ch * t + t0 + j];
+                }
             }
-            self.cpc.step(&yi, v[tt], ct);
+            self.cpc.run_chunk(&yi[..f * D_Y], &v[t0..t0 + f], &mut c[t0 * CH..(t0 + f) * CH]);
         }
         self.cpc.reset();
         c
@@ -457,6 +548,28 @@ impl P30Model {
         self.xc[D_A] = lf;
         self.xc[D_A + 1] = v;
         self.c.step(&self.team, &self.xc, mc, y_out);
+    }
+
+    /// step を束の f フレームに(ys [f][D_Y]・vs [f]・lfs [f] → a_out [f][D_A]・y_out [f][D_Y]・1 bit 同じ)。C の分け方は 1 rank のまま(enable_parallel しない組)。
+    pub(crate) fn step_chunk(&mut self, ys: &[f32], vs: &[f32], lfs: &[f32], a_out: &mut [f32], y_out: &mut [f32]) {
+        let f = vs.len();
+        let (op, mc) = (self.op.as_ref().expect("enroll_operator が先"), self.mem_c.as_ref().expect("enroll_target が先"));
+        let mut ctx = vec![0.0f32; f * CH];
+        self.cpc.run_chunk(ys, vs, &mut ctx);
+        let dx = D_A + 2;
+        let mut xc = vec![0.0f32; f * dx];
+        for j in 0..f {
+            let a = &mut a_out[j * D_A..(j + 1) * D_A];
+            self.play.run(&ctx[j * CH..(j + 1) * CH], op, a);
+            xc[j * dx..j * dx + D_A].copy_from_slice(a);
+            xc[j * dx + D_A] = lfs[j];
+            xc[j * dx + D_A + 1] = vs[j];
+        }
+        self.c.run_chunk(&xc, dx, mc, y_out);
+        if f > 0 {
+            self.ctx.copy_from_slice(&ctx[(f - 1) * CH..]);
+            self.xc.copy_from_slice(&xc[(f - 1) * dx..]);
+        }
     }
 }
 

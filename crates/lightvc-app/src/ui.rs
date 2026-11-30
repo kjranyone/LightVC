@@ -44,6 +44,7 @@ struct OfflineUi {
     source_wave_loading: Option<WaveLoad>,
     source_wave_error: Option<String>,
     result_wave: Option<Arc<wave::Wave>>,
+    result_wave_loading: Option<WaveLoad>,
     job: Option<Arc<crate::offline_tab::Job>>,
 }
 
@@ -215,7 +216,11 @@ impl LightVcUi {
                 self.offline.job = None;
             }
             if let Some(r) = s.offline_result.take() {
-                self.offline.result_wave = Some(Arc::new(wave::Wave::new(None, &r, SR)));
+                // 波形と出力装置の周波数への変換は長い結果だと重いので別の糸で。
+                let slot = Arc::new(Mutex::new(None));
+                self.offline.result_wave_loading = Some(slot.clone());
+                let x = r.clone();
+                std::thread::spawn(move || *slot.lock().unwrap() = Some(Ok(wave::Wave::new(None, &x, SR))));
                 self.offline.converted = Some(r);
             }
         }
@@ -243,6 +248,15 @@ impl LightVcUi {
                 }
             }
         }
+        if let Some(slot) = self.offline.result_wave_loading.clone() {
+            let done = slot.lock().unwrap().take();
+            if let Some(r) = done {
+                self.offline.result_wave_loading = None;
+                if let (Ok(w), true) = (r, self.offline.converted.is_some()) {
+                    self.offline.result_wave = Some(Arc::new(w));
+                }
+            }
+        }
         if let Some(p) = self.picks.reference.take() { self.offline.reference = Some(p); }
         if let Some(p) = self.picks.operator.take() { self.state.lock().unwrap().settings.operator.push(p); }
         if let Some(p) = self.picks.front.take() { self.state.lock().unwrap().settings.front = p.display().to_string(); }
@@ -260,6 +274,7 @@ impl LightVcUi {
             || self.state.lock().map(|s| s.loading).unwrap_or(false)
             || self.offline.converting
             || self.offline.source_wave_loading.is_some()
+            || self.offline.result_wave_loading.is_some()
             || self.offline.player.as_ref().is_some_and(|p| p.is_playing())
             || self.offline.source_preview.as_ref().is_some_and(|p| p.is_playing())
             || self.offline.reference_preview.as_ref().is_some_and(|p| p.is_playing())
@@ -403,7 +418,7 @@ impl LightVcUi {
                     cx.notify();
                 }))))
             .child(m3::meter(p.frac, c::primary(), c::secondary_container()))
-            .child(supporting("話し手と目標の声を測る段は、前回の変換の速さから残り時間を見積もります。"))
+            .when(self.rt_running, |s| s.child(supporting("リアルタイム変換が動いているあいだは CPU を取り合うので、ファイル変換は遅くなります。急ぐときはリアルタイム変換を止めてください。")))
     }
 }
 
@@ -439,8 +454,7 @@ fn stop_player(slot: &mut Option<AudioPlayer>) {
 
 fn play_path(slot: &mut Option<AudioPlayer>, path: &std::path::Path) -> anyhow::Result<()> {
     let (wav, sr) = audio_playback::load_audio_mono(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    let wav44 = audio_playback::resample_linear(&wav, sr);
-    *slot = Some(AudioPlayer::play(wav44)?);
+    *slot = Some(AudioPlayer::play(Arc::new(wav), sr)?);
     Ok(())
 }
 
@@ -851,6 +865,7 @@ impl LightVcUi {
                 };
                 this.offline.converted = None;
                 this.offline.result_wave = None;
+                this.offline.result_wave_loading = None;
                 stop_player(&mut this.offline.player);
                 this.offline.converting = true;
                 let job = crate::offline_tab::Job::new(rates);
