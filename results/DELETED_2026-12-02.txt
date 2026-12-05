@@ -1,0 +1,7 @@
+2026-12-02T03:39:54Z results/snv_p133_t4_smoke/ results/snv_p133_t4_smoke.log (段 P133 step j の煙の試験・200 歩・pgrep -f train で走行中の学習が無い事を確認)
+2026-12-02T05:19:05Z results/snv_p133_t5_smoke/ ・ results/snv_p133_t5_smoke.log(段 P133 step q の煙の試験・200 歩・pgrep -f train は該当なしを確認)
+2026-12-02T12:48:52Z results/snv_p134_pf_smoke/ ・ results/snv_p134_pf_smoke.log(段 P134 step h の煙の試験・200 歩・pgrep -f train は該当なしを確認)
+2026-12-02T17:27:26Z results/diag_p135_side_smoke/ ・ results/diag_p135_side_smoke.log(段 P135 step g の煙の試験・200 歩・pgrep -f train は該当なしを確認)
+2026-12-02T19:29:56Z results/diag_p135_dev_smoke/ ・ results/diag_p135_dev_smoke.log(段 P135 step h の煙の試験・200 歩・pgrep -f train は該当なしを確認)
+2026-12-02T19:43:32Z results/diag_p135_key_smoke/ ・ results/diag_p135_key_smoke.log(段 P135 step i の煙の試験・200 歩・同じ鎖の中で本番の前に削除)
+2026-12-02T23:28:04Z results/snv_p136/resid_smoke.json (2 声の煙テストの出力・段 P136 step a)

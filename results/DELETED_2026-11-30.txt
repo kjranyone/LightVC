@@ -1,0 +1,28 @@
+# 2026-11-30(段 P128 step c の試走の片付け・pgrep -f train で走行中の学習なしを確認)
+results/snv_p128_y_smoke/last.pt
+results/snv_p128_y_smoke/snap/ema_0k.pt
+results/snv_p128_y_smoke/train.jsonl
+
+# 2026-11-30T06:46:43Z Colab の走行の一時ログ(段 P128 step c・証拠は .train.log と .colab.env.json に残る・pgrep -f train_snv で走行なしを確認)
+results/snv_p128_y.colab.launch.log
+results/snv_p128_y.colab.up.log
+results/snv_p128_y.colab.watch.log
+results/snv_p128_y.colab.exit
+
+# 2026-11-30T16:47:24Z devA の評価の入力の洗い出しの試走(n=2・CPU)
+results/snv_p129_dev_smoke/rows.json
+
+# 2026-11-30T17:44:04Z Colab の devA の番の 1 回目(リンク先の欠けで即終了)の残り
+results/snv_p129_dev/dev_product.log
+results/snv_p129_dev.train.log
+results/snv_p129_dev.colab.{up,launch,watch}.log
+
+# 2026-11-30T23:39:01Z 段 P129 step b / c の Colab の走行の一時ログ(証拠は .train.log と .colab.env.json に残す・pgrep -f train = 走行中の学習なし)
+results/snv_p129_devc.colab.exit
+results/snv_p129_devc.colab.launch.log
+results/snv_p129_devc.colab.up.log
+results/snv_p129_devc.colab.watch.log
+results/snv_p129_dev.colab.exit
+results/snv_p129_dev.colab.launch.log
+results/snv_p129_dev.colab.up.log
+results/snv_p129_dev.colab.watch.log

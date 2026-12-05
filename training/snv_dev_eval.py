@@ -146,7 +146,7 @@ def main() -> int:
             torch.cuda.empty_cache()
         return 0
     from faster_whisper import WhisperModel
-    asr = WhisperModel("large-v3", device=DEV, compute_type="float16" if DEV == "cuda" else "int8")
+    asr = WhisperModel("large-v3", device=DEV, compute_type=os.environ.get("SNV_ASR_CT") or ("float16" if DEV == "cuda" else "int8"))
     utmos = torch.hub.load("tarepan/SpeechMOS:v1.2.0", "utmos22_strong", trust_repo=True).to(DEV).eval()
     mos = lambda y16: float(utmos(torch.from_numpy(y16).float()[None].to(DEV), 16000).item())
 

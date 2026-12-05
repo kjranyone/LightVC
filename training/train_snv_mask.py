@@ -154,19 +154,31 @@ def features(M: nn.Module, x: np.ndarray, dev: str) -> dict:
         xin = xt[None].to(dev)
         p = torch.sigmoid(M.gate(xin)[0, 0].double()).cpu()[:Tn]
         op = hysteresis(p, *M.hyst, M.thr) if M.hyst else p >= M.thr
-        mon = (op | (p >= M.thr)) if getattr(M, "inst_mask", False) else op
+        ithr = float(os.environ.get("SNV_GATE_ITHR") or getattr(M, "inst_thr", None) or M.thr)
+        soft = os.environ.get("SNV_GATE_ISOFT") or getattr(M, "inst_soft", None)
+        soft = tuple(float(q) for q in soft.split(",")) if isinstance(soft, str) else soft
+        if0 = os.environ.get("SNV_GATE_IF0") or getattr(M, "inst_f0", None) or "myin"
+        keep = if0 == "keep"
+        inst = getattr(M, "inst_mask", False)
+        mon = (op | (p >= ithr)) if inst else op
         mm = torch.sigmoid(M.mask(xin)[0].double()).transpose(0, 1).cpu()[:Tn].sqrt()
         if M.gamma != 1.0:
             mm = mm.pow(M.gamma)
-        m = torch.where(mon[:, None], mm, torch.ones_like(mm))
+        if inst and soft:
+            w = torch.where(op, torch.ones_like(p), ((p - soft[0]) / (soft[1] - soft[0])).clamp(0.0, 1.0))
+            mon = w > 0
+            m = 1.0 - w[:, None] * (1.0 - mm)
+        else:
+            m = torch.where(mon[:, None], mm, torch.ones_like(mm))
+        sw = torch.zeros_like(op) if if0 == "none" else (op if keep else mon)
         if os.environ.get("SNV_F0V4") == "1":
             import snv_f0v4 as V4
             fn, fv, bn = V4.f0_dual_track(xt)
-            if mon.any() and M.dec == "myin":
+            if sw.any() and M.dec == "myin":
                 fm, bm = P.f0_track_myin(xt, m)
-                fn = torch.where(mon, fm, fn)
-                fv = torch.where(mon, fm, fv)
-                bn = torch.where(mon, bm, bn)
+                fn = torch.where(sw, fm, fn)
+                fv = torch.where(sw, fm, fv)
+                bn = torch.where(sw, bm, bn)
             f_ep = torch.where((fv <= 0) & (fn > 0), fn, fv)
             u = features_with_mask(x, m, (fn, bn), f0_env=f_ep)
             u["c0_20"] = V4.short_c0(x, Tn, 20.0)

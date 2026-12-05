@@ -205,6 +205,10 @@ def main() -> int:
     ap.add_argument("--sdir", default="")
     ap.add_argument("--dly", type=int, default=0)
     ap.add_argument("--rnv", type=float, default=0.0)
+    ap.add_argument("--side", action="store_true")
+    ap.add_argument("--side_mode", default="raw", choices=("raw", "dev", "key"))
+    ap.add_argument("--adv", type=float, default=0.0)
+    ap.add_argument("--adv_warm", type=int, default=1000)
     a = ap.parse_args()
     out = ROOT / "results" / a.tag
     out.mkdir(parents=True, exist_ok=True)
@@ -250,6 +254,37 @@ def main() -> int:
         Pl.proj.load_state_dict(ck0["proj"]), C.load_state_dict(ck0["C"])
         print("init", a.init, "step", ck0.get("step"), flush=True)
     params = list(Pl.proj.parameters()) + list(C.parameters())
+    Sd = None
+    if a.side:
+        import snv_p135_side as SIDE
+        SIDE.unit()
+        g0 = random.Random(0)
+        ys = np.concatenate([u["y"][:25][:, u["v"] > 0] for nm in g0.sample(tr, 60) for u in corpus[nm]["norm"][:3]], 1)
+        Sd = SIDE.Side(torch.from_numpy(ys.mean(1)), torch.from_numpy(ys.std(1) + 1e-3), out=256 if a.side_mode == "key" else T.D_A).to(dev)
+        params += list(Sd.parameters())
+        print("side: 単体の確かめ ok(初期値 0・未来不変性)・params", sum(q.numel() for q in Sd.parameters()), flush=True)
+    Dc, optD = None, None
+    if a.adv > 0:
+        import snv_p136_adv as ADV
+        assert Sd is None, "--adv は脇の道なしの腕だけ"
+        ADV.unit()
+        g0 = random.Random(0)
+        ys = np.concatenate([u["y"][:25][:, u["v"] > 0] for nm in g0.sample(tr, 60) for u in corpus[nm]["norm"][:3]], 1)
+        Dc = ADV.Critic(torch.from_numpy(ys.mean(1)), torch.from_numpy(ys.std(1) + 1e-3)).to(dev)
+        optD = torch.optim.Adam(Dc.parameters(), lr=2e-4, betas=(0.5, 0.9))
+        print("adv: w", a.adv, "warm", a.adv_warm, "D params", sum(q.numel() for q in Dc.parameters()), flush=True)
+    sd_add = (lambda y, v, m: Sd(y, m)) if Sd is not None else (lambda y, v, m: 0.0)
+    menv = (lambda y, v, m: SIDE.mean_env(y, v, m)) if Sd is not None else (lambda y, v, m: None)
+    DEVM = Sd is not None and a.side_mode == "dev"
+    KEYM = Sd is not None and a.side_mode == "key"
+    if KEYM:
+        sd_add = lambda y, v, m: 0.0
+    if DEVM or KEYM:
+        assert a.cb and not a.xc0 and a.cn == 0 and a.w_bt == 0, "--side_mode dev は符号帳つき・xc0 なし・cn 0・w_bt 0 の腕だけ"
+
+    def play_dev(yc: torch.Tensor, y: torch.Tensor, v: torch.Tensor, st: tuple, M: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        xw = Pl.white(yc, v, st)
+        return Pl.proj(xw.transpose(1, 2)).transpose(1, 2) + Sd(y, m, SIDE.deviation(xw, y, Pl.cb, Pl.cb_s2, M))
     cap: list = []
     if a.ent_w > 0:
         assert a.circ == "x" and 0 < a.ent_lo < a.ent_hi < 1
@@ -283,13 +318,33 @@ def main() -> int:
     def forward(b: dict, noisy: bool = False) -> tuple:
         st_ref = Pl.mean_of(b["ryc"], b["rv"], b["rmask"])
         st_src = Pl.mean_of(b["xry"], b["xrv"], b["rmask"])
-        s = C.structure(b["ry"], Pl(b["ryc"], b["rv"], st_ref), b["rmask"])
+        b["_mref"], b["_msrc"] = menv(b["ry"], b["rv"], b["rmask"]), menv(b["xry"], b["xrv"], b["rmask"])
+        if DEVM:
+            wr = b["rv"] * b["rmask"].float()
+            xr = Pl.white(b["ryc"], b["rv"], st_ref)
+            b["_Mref"] = SIDE.class_means(xr, b["ry"], wr, Pl.cb, Pl.cb_s2, b["_mref"])
+            b["_Msrc"] = SIDE.class_means(Pl.white(b["xry"], b["xrv"], st_src), b["xry"], b["xrv"] * b["rmask"].float(), Pl.cb, Pl.cb_s2, b["_msrc"])
+            s = C.structure(b["ry"], Pl.proj(xr.transpose(1, 2)).transpose(1, 2) + Sd(b["ry"], b["_mref"], SIDE.deviation(xr, b["ry"], Pl.cb, Pl.cb_s2, b["_Mref"])), b["rmask"])
+            lf = (b["xlf"] + b["dlf"][:, None]) * b["xv"]
+            return st_ref, s, lf, play_dev(b["xy"], b["xy"], b["xv"], st_src, b["_Msrc"], b["_msrc"]), b["ok"].clone()
+        if KEYM:
+            wr = b["rv"] * b["rmask"].float()
+            xr = Pl.white(b["ryc"], b["rv"], st_ref)
+            b["_Mref"] = SIDE.class_means(xr, b["ry"], wr, Pl.cb, Pl.cb_s2, b["_mref"])
+            b["_Msrc"] = SIDE.class_means(Pl.white(b["xry"], b["xrv"], st_src), b["xry"], b["xrv"] * b["rmask"].float(), Pl.cb, Pl.cb_s2, b["_msrc"])
+            s = C.structure(b["ry"], Pl.proj(xr.transpose(1, 2)).transpose(1, 2), b["rmask"], ka=Sd(b["ry"], b["_mref"], SIDE.deviation(xr, b["ry"], Pl.cb, Pl.cb_s2, b["_Mref"])))
+            lf = (b["xlf"] + b["dlf"][:, None]) * b["xv"]
+            xs = Pl.white(b["xy"], b["xv"], st_src)
+            b["_qa"] = Sd(b["xy"], b["_msrc"], SIDE.deviation(xs, b["xy"], Pl.cb, Pl.cb_s2, b["_Msrc"]))
+            return st_ref, s, lf, Pl.proj(xs.transpose(1, 2)).transpose(1, 2), b["ok"].clone()
+        s = C.structure(b["ry"], Pl(b["ryc"], b["rv"], st_ref) + sd_add(b["ry"], b["rv"], b["_mref"]), b["rmask"])
         lf = (b["xlf"] + b["dlf"][:, None]) * b["xv"]
         if noisy and a.cn > 0:
             f = Pl.feat(b["xy"], b["xv"], st_src)
             a_src = Pl.proj((f + a.cn * torch.randn_like(f)).transpose(1, 2)).transpose(1, 2)
         else:
             a_src = Pl(b["xy"], b["xv"], st_src)
+        a_src = a_src + sd_add(b["xy"], b["xv"], b["_msrc"])
         return st_ref, s, lf, a_src, b["ok"].clone()
 
     def back(b: dict, st_ref: tuple, s: dict, lf: torch.Tensor, a_src: torch.Tensor) -> torch.Tensor:
@@ -299,11 +354,15 @@ def main() -> int:
         d = torch.where(vb.sum(-1) > 10, vm(roll(b["lf"]), vb) - vm(lf, b["xv"]), torch.zeros_like(vb.sum(-1)))[:, None]
         with torch.no_grad():
             yB = C(a_src, (lf + d) * b["xv"], b["xv"], {k: roll(z) for k, z in s.items()})
-        return C(Pl(yB, b["xv"], tuple(roll(z) for z in st_ref)), lf, b["xv"], s)
+        if DEVM:
+            return C(play_dev(yB, yB, b["xv"], tuple(roll(z) for z in st_ref), roll(b["_Mref"]), roll(b["_mref"])), lf, b["xv"], s)
+        return C(Pl(yB, b["xv"], tuple(roll(z) for z in st_ref)) + sd_add(yB, b["xv"], roll(b["_mref"]) if Sd is not None else None), lf, b["xv"], s)
 
     @torch.no_grad()
     def evaluate() -> dict:
         Pl.eval(), C.eval()
+        if Sd is not None:
+            Sd.eval()
         rec: dict = {}
         for name, bs_ in vbs.items():
             ls, lt, en, mx, ef, lb = [], [], [], [], [], []
@@ -311,7 +370,7 @@ def main() -> int:
                 b = to_dev(vb)
                 st_ref, s, lf, a_src, m = forward(b)
                 m[:, :T.WARM_SELF] = 0
-                ls.append(float(T.masked_l1(C(a_src, lf, b["xv"], s), b["y"], m)))
+                ls.append(float(T.masked_l1(C(a_src, lf, b["xv"], s, qa=b.get("_qa")) if KEYM else C(a_src, lf, b["xv"], s), b["y"], m)))
                 mb = m.clone()
                 mb[:, :T.WARM_CYC] = 0
                 lb.append(float(T.masked_l1(back(b, st_ref, s, lf, a_src), b["y"], mb)))
@@ -321,6 +380,8 @@ def main() -> int:
                 en.append(e_), mx.append(x_), ef.append(f_)
             rec |= {f"val_{name}_l1": float(np.mean(ls)), f"trivial_{name}": float(np.mean(lt)), f"attn_max_{name}": float(np.mean(mx)), f"attn_eff_{name}": float(np.mean(ef)), f"val_{name}_bt": float(np.mean(lb))}
         Pl.train(), C.train()
+        if Sd is not None:
+            Sd.train()
         return rec
 
     r0 = evaluate()
@@ -334,33 +395,53 @@ def main() -> int:
         ms[:, :T.WARM_SELF] = 0
         mc[:, :T.WARM_CYC] = 0
         cap.clear()
-        yA = C(a_src, lf, b["xv"], s)
+        yA = C(a_src, lf, b["xv"], s, qa=b.get("_qa")) if KEYM else C(a_src, lf, b["xv"], s)
         l_self = T.masked_l1(yA, b["y"], ms)
         yR = yA.detach() if a.dly == 0 else torch.cat([yA.detach()[..., :1].expand(-1, -1, a.dly), yA.detach()[..., :-a.dly]], -1)
-        l_rend = torch.zeros((), device=dev) if a.no_rend else T.masked_l1(C(Pl(yR, b["xv"], st_ref), lf, b["xv"], s), b["y"], mc)
+        if KEYM:
+            xR = Pl.white(yR, b["xv"], st_ref)
+            l_rend = T.masked_l1(C(Pl.proj(xR.transpose(1, 2)).transpose(1, 2), lf, b["xv"], s, qa=Sd(yR, b["_mref"], SIDE.deviation(xR, yR, Pl.cb, Pl.cb_s2, b["_Mref"]))), b["y"], mc)
+        else:
+            a_rend = play_dev(yR, yR, b["xv"], st_ref, b["_Mref"], b["_mref"]) if DEVM else Pl(yR, b["xv"], st_ref) + sd_add(yR, b["xv"], b["_mref"])
+            l_rend = torch.zeros((), device=dev) if a.no_rend else T.masked_l1(C(a_rend, lf, b["xv"], s), b["y"], mc)
         loss = l_self + l_rend
         l_bt = T.masked_l1(back(b, st_ref, s, lf, a_src), b["y"], mc * b["isx"][:, None]) if a.w_bt > 0 else torch.zeros((), device=dev)
         loss = loss + a.w_bt * l_bt
         l_ent, frac, marg = (read_spread(cap[0], s, ms) if a.ent_w > 0 else (torch.zeros((), device=dev), 0.0, 0.0))
         loss = loss + a.ent_w * l_ent
+        l_d, l_adv, l_fm = (torch.zeros((), device=dev),) * 3
+        if Dc is not None:
+            ca, cz = a_src.detach(), s["z"].detach()
+            l_d = Dc.d_loss(b["y"], yA.detach(), ca, cz, ms)
+            optD.zero_grad(set_to_none=True)
+            l_d.backward()
+            torch.nn.utils.clip_grad_norm_(Dc.parameters(), 10.0)
+            optD.step()
+            w_adv = a.adv * min(1.0, max(0.0, (step - a.adv_warm) / max(a.adv_warm, 1)))
+            if w_adv > 0:
+                l_adv, l_fm = Dc.g_loss(b["y"], yA, ca, cz, ms)
+                loss = loss + w_adv * (l_adv + 2.0 * l_fm)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
         sched.step()
         if step % 200 == 0:
-            print(f"step {step} self {float(l_self):.4f} rend {float(l_rend):.4f} gn {float(gn):.2f} {(time.time() - t0) / step:.3f}s/step" + (f" bt {float(l_bt):.4f}" if a.w_bt > 0 else "") + (f" ent {float(l_ent):.4f} frac {math.exp(frac):.4f} marg {math.exp(marg):.3f}" if a.ent_w > 0 else ""), flush=True)
+            print(f"step {step} self {float(l_self):.4f} rend {float(l_rend):.4f} gn {float(gn):.2f} {(time.time() - t0) / step:.3f}s/step" + (f" bt {float(l_bt):.4f}" if a.w_bt > 0 else "") + (f" ent {float(l_ent):.4f} frac {math.exp(frac):.4f} marg {math.exp(marg):.3f}" if a.ent_w > 0 else "") + (f" d {float(l_d):.4f} adv {float(l_adv):.4f} fm {float(l_fm):.4f}" if Dc is not None else ""), flush=True)
         if step % 2000 == 0 or step == steps:
             cap.clear()
             rec = {"step": step, "train_self": float(l_self), "train_rend": float(l_rend), "sec": time.time() - t0} | ({"train_ent": float(l_ent), "read_frac": math.exp(frac), "read_marg": math.exp(marg)} if a.ent_w > 0 else {}) | evaluate()
             cap.clear()
             log["evals"].append(rec)
             print("eval", json.dumps(rec), flush=True)
-            ck = {"proj": Pl.proj.state_dict(), "C": C.state_dict(), "cpc": a.cpc, "step": step, "circ": a.circ, "play": "wst", "pca": a.pca, "xdir": a.xdir, "p_x": a.p_x, "ndir": a.ndir, "p_n": a.p_n, "p_nref": a.p_nref, "n_plain": a.n_plain, "lags": list(lags), "shrink": a.shrink, "cb": a.cb, "xc0": a.xc0, "ent": [a.ent_lo, a.ent_hi, a.ent_w, a.marg_lo], "w_bt": a.w_bt, "init": a.init, "cn": a.cn, "no_rend": a.no_rend, "envc": T.ENVC, "sdir": a.sdir, "dly": a.dly, "rnv": a.rnv, "bneck": a.bneck}
+            ck = ({"side": Sd.state_dict(), "side_mode": a.side_mode} if Sd is not None else {}) | ({"adv": a.adv, "adv_warm": a.adv_warm} if Dc is not None else {}) | {"proj": Pl.proj.state_dict(), "C": C.state_dict(), "cpc": a.cpc, "step": step, "circ": a.circ, "play": "wst", "pca": a.pca, "xdir": a.xdir, "p_x": a.p_x, "ndir": a.ndir, "p_n": a.p_n, "p_nref": a.p_nref, "n_plain": a.n_plain, "lags": list(lags), "shrink": a.shrink, "cb": a.cb, "xc0": a.xc0, "ent": [a.ent_lo, a.ent_hi, a.ent_w, a.marg_lo], "w_bt": a.w_bt, "init": a.init, "cn": a.cn, "no_rend": a.no_rend, "envc": T.ENVC, "sdir": a.sdir, "dly": a.dly, "rnv": a.rnv, "bneck": a.bneck}
             torch.save(ck, out / "last.pt")
             if step == steps // 2:
                 torch.save(ck, out / f"step{step // 1000}k.pt")
             (out / "train_log.json").write_text(json.dumps(log, indent=1))
+            if Dc is not None and step >= 4000 and rec["val_x_l1"] > 1.25 * 0.0907:
+                print(f"TRIPWIRE: 敵対の腕の検証の L1(声を跨ぐ){rec['val_x_l1']:.4f} > 0.113 at {step} → stop", flush=True)
+                return 2
             if step == 10000 and rec["val_c_l1"] > 0.8 * rec["trivial_c"]:
                 print(f"TRIPWIRE: val L1 {rec['val_c_l1']:.4f} > 0.8 × trivial {rec['trivial_c']:.4f} at 10k → stop", flush=True)
                 return 2

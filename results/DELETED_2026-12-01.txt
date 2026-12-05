@@ -1,0 +1,8 @@
+results/snv_p130/where_smoke.log (4 人だけの動作確認のログ・2026-12-01T02:48:24Z)(pgrep -f train = 走行中の学習なし)
+2026-12-01 results/snv_p132_t_smoke/ results/snv_p132_t_smoke.log (段 P132 step d の試走 200 歩・走行中の学習なしを pgrep で確認)
+2026-12-01 results/snv_p132_t2_smoke/ results/snv_p132_t2_smoke.log (段 P132 腕 t2 の試走 200 歩・走行中の学習なしを確認)
+
+## 2026-12-01T13:35:06Z 段 P133 の鎖の smoke(当日中に削除・pgrep -f train は走行なし)
+results/snv_p133b_smoke_c
+results/snv_p133b_smoke_cpc
+results/snv_p133/smoke_b.log

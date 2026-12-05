@@ -228,6 +228,14 @@ class System:
             import train_snv_p3 as P3
             self.Pl = P3.make_play(ROOT / st["cpc"], st.get("play", "c"), ROOT / st["pca"] if st.get("pca") else None, st.get("lags"), st.get("shrink"), ROOT / st["cb"] if st.get("cb") else None, bool(st.get("xc0"))).to(DEV).eval()
             self.Pl.proj.load_state_dict(st["proj"])
+            self.side = None
+            if "side" in st:
+                import snv_p135_side as SIDE
+                self.SIDE = SIDE
+                self.side = SIDE.Side(st["side"]["gmean"], st["side"]["gstd"], out=st["side"]["net.4.weight"].shape[0]).to(DEV).eval()
+                self.side.load_state_dict(st["side"])
+                self.side_mode = st.get("side_mode", "raw")
+                self.mcache: dict = {}
             if os.environ.get("SNV_WF16"):
                 half_weights(self.C, self.Pl.cpc)
             if self.tf:
@@ -336,7 +344,23 @@ class System:
             elif self.p3:
                 assert not self.envc or all("yc" in u for u in refs), f"固定の窓の包絡が無い参照が在る({key})"
                 ryc = struct_inputs([self.cy(u) for u in refs])[0]
-                self.cache[key] = self.C.structure(ry, self.Pl(ryc, rv, self.Pl.mean_of(ryc, rv, rm)), rm)
+                ra = self.Pl(ryc, rv, self.Pl.mean_of(ryc, rv, rm))
+                if getattr(self, "side", None) is not None:
+                    mt = self.SIDE.mean_env(ry, rv, rm)
+                    ka = None
+                    if self.side_mode in ("dev", "key"):
+                        xr = self.Pl.white(ryc, rv, self.Pl.mean_of(ryc, rv, rm))
+                        Mt = self.SIDE.class_means(xr, ry, rv * rm.float(), self.Pl.cb, self.Pl.cb_s2, mt)
+                        sd = self.side(ry, mt, self.SIDE.deviation(xr, ry, self.Pl.cb, self.Pl.cb_s2, Mt))
+                        if self.side_mode == "key":
+                            ka = sd
+                        else:
+                            ra = ra + sd
+                    else:
+                        ra = ra + self.side(ry, mt)
+                    self.cache[key] = self.C.structure(ry, ra, rm, ka=ka) if ka is not None else self.C.structure(ry, ra, rm)
+                else:
+                    self.cache[key] = self.C.structure(ry, ra, rm)
                 if os.environ.get("SNV_KV16"):
                     self.cache[key] = self.cache[key] | {q: self.cache[key][q].half().float() for q in ("k", "v")}
             else:
@@ -521,7 +545,23 @@ class System:
         if self.tf:
             Tm, b, self.tf_log = self.tf_fit(src, stat, S, k * T.LN2_12 if dlf_c is None else dlf_c)
             pl = self.tf_play(self.Pl.feat(y, v, self.op_stat(stat)), (Tm, b))
-        yo = self.C(pl, lfc, v, S)
+        if getattr(self, "side", None) is not None:
+            sy, sv, sm, _ = struct_inputs([self.prep(u) for u in stat] if self.sep is not None else stat)
+            mo = self.SIDE.mean_env(sy, sv, sm)
+            qa = None
+            if self.side_mode in ("dev", "key"):
+                sto = self.op_stat(stat)
+                mk = tuple(id(u) for u in stat)
+                if mk not in self.mcache:
+                    self.mcache[mk] = self.SIDE.class_means(self.Pl.white(sy, sv, sto), sy, sv * sm.float(), self.Pl.cb, self.Pl.cb_s2, mo)
+                sd = self.side(y, mo, self.SIDE.deviation(self.Pl.white(y, v, sto), y, self.Pl.cb, self.Pl.cb_s2, self.mcache[mk]))
+                if self.side_mode == "key":
+                    qa = sd
+                else:
+                    pl = pl + sd
+            else:
+                pl = pl + self.side(y, mo)
+        yo = self.C(pl, lfc, v, S, qa=qa) if getattr(self, "side", None) is not None and qa is not None else self.C(pl, lfc, v, S)
         for kind in self.fb:
             yo = self.fallback(kind, src, y, v, pl, yo, stat, S)
         if self.hg:
@@ -609,6 +649,27 @@ def draw(gen: torch.nn.Module, cond: torch.Tensor, f0: torch.Tensor, wav: np.nda
     return gen(cond, ex)[0].cpu().numpy()[gen.delay :].astype(np.float32)
 
 
+class YS(list):
+    m: np.ndarray | None = None
+
+
+def gv_post(yo: torch.Tensor, m: np.ndarray, g: np.ndarray) -> torch.Tensor:
+    """段 P128 の後段 = 包絡 1〜24 行を因果の 3 帯(8 Hz・20 Hz の 1 次の低域)に分け、行 × 帯の固定の倍率 g を掛ける(SNV_YGV=<倍率の npy>・m は参照の有声の平均)。"""
+    from scipy.signal import lfilter
+
+    y = yo[0, 1:25].double().cpu().numpy()
+
+    def lp(fc: float) -> np.ndarray:
+        a = 1.0 - float(np.exp(-2.0 * np.pi * fc / (SR / N.HOP)))
+        return lfilter([a], [1.0, a - 1.0], y, axis=-1, zi=(1.0 - a) * y[:, :1])[0]
+
+    l8, l20 = lp(8.0), lp(20.0)
+    o = m[:, None] + g[:, :1] * (l8 - m[:, None]) + g[:, 1:2] * (l20 - l8) + g[:, 2:3] * (y - l20)
+    out = yo.clone()
+    out[0, 1:25] = torch.from_numpy(o).to(yo)
+    return out
+
+
 class Ens:
     """ens:<系>|<系>|… = 複数の系の回路の出力(描画の前の 29 次元)の平均を描く(paper_snv 段 P74 step d)。"""
 
@@ -620,11 +681,19 @@ class Ens:
         return self.parts[0].prep(u)
 
     def structure(self, key: str, refs: list[dict]) -> list:
-        return [p.structure(key, refs) for p in self.parts]
+        S = YS(p.structure(key, refs) for p in self.parts)
+        if os.environ.get("SNV_YGV"):
+            S.m = np.concatenate([u["y"][1:25][:, u["f0"] > 0] for u in refs], 1).mean(1)
+        return S
 
     @torch.no_grad()
     def convert(self, src: dict, stat: list[dict], S: list, k: int, with_y: bool = False, dlf_c: float | None = None):
         yo = sum(p.convert(src, stat, s, k, with_y=True, dlf_c=dlf_c, draw=False)[1][:, :29] for p, s in zip(self.parts, S)) / len(self.parts)
+        if os.environ.get("SNV_YGV") and getattr(S, "m", None) is not None:
+            yo = gv_post(yo, S.m, np.load(ROOT / os.environ["SNV_YGV"]).astype(np.float64))
+        if os.environ.get("SNV_YPF"):
+            import snv_p134_pf as PF134
+            yo = PF134.apply(yo, os.environ["SNV_YPF"])
         wav = src_wav(src) if (getattr(self.parts[0].gen, "fast", 0) or getattr(self.parts[0].gen, "msub", 0)) else None
         w = self.parts[0].render(self.parts[0].prep(src), yo, k, wav)
         return (w, yo) if with_y else w

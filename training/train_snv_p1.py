@@ -199,21 +199,23 @@ class Circ(nn.Module):
         self.venc = nn.Sequential(nn.Conv1d(D_Y, ch, 3, padding=1), nn.ReLU(), nn.Conv1d(ch, heads * dv, 3, padding=1))
         self.o = nn.Linear(heads * dv, ch)
 
-    def structure(self, ry: torch.Tensor, ra: torch.Tensor, rmask: torch.Tensor) -> dict:
+    def structure(self, ry: torch.Tensor, ra: torch.Tensor, rmask: torch.Tensor, ka: torch.Tensor | None = None) -> dict:
         w = rmask[:, None].float()
         z = self.gz((self.genc(ry) * w).sum(-1) / w.sum(-1).clamp(min=1.0))
         B, Tr = rmask.shape
-        k = self.k(ra.transpose(1, 2)).view(B, Tr, self.heads, self.dk).transpose(1, 2)
+        k = self.k(ra.transpose(1, 2))
+        k = (k if ka is None else k + ka.transpose(1, 2)).view(B, Tr, self.heads, self.dk).transpose(1, 2)
         v = self.venc(ry).transpose(1, 2).reshape(B, Tr, self.heads, self.dv).transpose(1, 2)
         return {"z": z, "k": k, "v": v, "rmask": rmask}
 
-    def forward(self, a: torch.Tensor, lf: torch.Tensor, v: torch.Tensor, s: dict) -> torch.Tensor:
+    def forward(self, a: torch.Tensor, lf: torch.Tensor, v: torch.Tensor, s: dict, qa: torch.Tensor | None = None) -> torch.Tensor:
         h = self.inp(torch.cat([a, lf[:, None], v[:, None]], 1))
         for i, blk in enumerate(self.blocks):
             h = blk(h, s["z"])
             if i == 3:
                 B, C, T = h.shape
-                q = self.q(h.transpose(1, 2)).view(B, T, self.heads, self.dk).transpose(1, 2)
+                q = self.q(h.transpose(1, 2))
+                q = (q if qa is None else q + qa.transpose(1, 2)).view(B, T, self.heads, self.dk).transpose(1, 2)
                 ctx = ref_attention(q, s["k"], s["v"], s["rmask"]).transpose(1, 2).reshape(B, T, self.heads * self.dv)
                 h = h + self.o(ctx).transpose(1, 2)
         return self.head(h)

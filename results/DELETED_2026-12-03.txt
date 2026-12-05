@@ -1,0 +1,5 @@
+2026-12-03T00:07:20Z results/diag_p136_adv_smoke/・diag_p136_adv_smoke.log (煙テスト・段 P136 step c2)
+results/snv_p138/org.json・org.log  生成が起動に失敗した状態(Qwen の声 0 本)で測定だけが走った空の出力(2026-12-03・pgrep -f train は走行なし・生成し直して測り直す)
+results/snv_p138b_smoke_cpc・results/snv_p138b_smoke_c  段 P138 step c の鎖の試し走り(b・200 歩・通過・2026-12-03・学習の走行なしを ps で確認)
+results/snv_p138b_cpc(手元で 7000 歩まで進めた途中の重み)・results/snv_p138b.chain.log  Colab の A100 が取れたので手元の並走を止めて消した(2026-12-03・同じ腕を Colab で最初から学ぶ・学習の走行は ps で確認: 残るのは手元の snv_p138e と Colab の snv_p138b)
+results/snv_p140_t6_smoke  段 P140 step b の試し走り(200 歩・通過・2026-12-03・学習の走行なしを ps で確認)
