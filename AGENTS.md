@@ -54,7 +54,7 @@
   - `data/snv_e1` — 600 声（女 480・男 120）× 普通の発話 10 本（`training/snv_e1_gen.py`）
   - `data/snv_e1nv` — 同じ 600 声の音素の無い発声 7 種（喘ぎ・悲鳴・吐息・息切れ・泣き声・笑い・混ざり・`training/snv_e1nv_gen.py`）
   - `data/snv_d` — 同じ声が同じ文を読み合う内容共有コーパス（`training/snv_d_gen.py`）
-  - 特徴ディレクトリ: 前段 v3 は `data/snv_p_feat`（`snv_p_feat.py`）、前段 v4（現行製品）は `data/snv_p_feat_v4`・`x16_v4`・`st_v4`・`st_x16_v4`（`snv_p125_feat.py`）。データの由来一覧は `data/README.md`。
+  - 特徴ディレクトリ: 前段 v3 は `data/snv_p_feat`（`snv_p_feat.py`）、前段 v4（前の製品）は `data/snv_p_feat_v4`・`x16_v4`・`st_v4`・`st_x16_v4`（`snv_p125_feat.py`）、前段 v5_veto（現行製品・追跡器 t5 + 拒否）は `data/snv_p_feat_v5t5f`・`st_v5t5f`（cv / a0 / real / e1 だけ・学習の特徴 x16 と d は無い）、前段 v5（追跡器 t3・現行の回路 `snv_p133{a,b,e}_c` を学んだ特徴）は `data/snv_p_feat_v5`・`x16_v5`・`st_v5`・`st_x16_v5`（`SNV_FEAT_VER` で版を選ぶ）。データの由来一覧は `data/README.md`。
 - **別の合成生成器・合成データセットの追加は可**（オーナー判断 2026-11-16・`paper_snv.md` §9 O28）。許諾を確認して `NOTICE` と台帳に残す。本物の音声から学ばない・実在人物を参照にしない・`female-dataset` の文を外部サービスへ送らない原則は不変。
 - **入力側の乱しには本物の非音声の音源を使ってよい**（オーナー判断 2026-11-08）:
   - 音声を含まず許諾が明らかなもののみ（CC0 / CC BY / Public Domain。NC・ND・SA 不可）。人の声は AudioSet 分類器（AST 閾値 0.02）で除去。
@@ -99,16 +99,19 @@ cargo run -p lightvc-xtask -- package                  # bundle + CLI + 3重み 
 ## Architecture Rules
 
 - **推論は全て Rust**（自作実装・外部推論ランタイム不要・Candle は 2026-11-10 に撤去）。**学習は全て PyTorch (`uv`)**。
-- **製品の経路 ＝ `paper_snv.md` 段 P126 の `K3G-v4`**（2026-11-28 採用・耳の関門「うーん、ええんちゃう」通過）:
-  1. **前段＋瞬時マスク門**（`p_gate.rs`・`p_front.rs`・`results/snv_p126_gate_export`）: 前段 `v4_dual`（`W_YIN = 600`・`ENV_CAP_MS = 7.5`・`TAU_UV_HZ = 500`・`F0_MODE = "v4_dual"`）＋ `inst_mask = true`（`thr = 0.8`・錨切替は `hyst = [40, 100]`）。
-  2. **変換網 `K3G-v4`**（`k3g_model.rs`・`p30_model.rs`・`p_fixenv.rs`・`results/snv_p126_k3g16kv_export` = `snv_p125{a,b,e}_c`）: 符号と回路 3 組の平均＋錨フォールバック、重み・注意 KV ともに f16、`target_v4 = true`。
-  3. **出力部 `snv_p123_s` ＋ 出力の番**（`rvoc.rs`・`out_guard.rs`・`results/snv_p123_s/export_20k`）: `delay = 480`・因果 3 点包絡平滑 `env_smooth = 0.25`・尖頭値保護 `out_guard`。
-  - `lightvc_core::snv_stream::SnvStream` が 48 kHz・240 サンプル（5 ms）単位・**4 スレッド並列**（関門 S 最悪 `p99 = 4.89 / 4.67 ms < 5.0 ms`）で流し、アルゴリズム遅延は `HOP + DELAY = 720` サンプル（`15.0 ms`）。GUI・CLAP/VST3・CLI 全て共通。
-  - `training/snv_p0_front.py` の既定環境変数は旧 v3 互換のままなので、PyTorch 側で現行製品を測る・書き出すときは必ず `SNV_F0V4=1 SNV_WIN_CAP_MS=7.5 SNV_W_YIN=600 SNV_TAU_UV=500 SNV_FEAT=data/snv_p_feat_v4` を付ける。
+- **製品の経路 ＝ `paper_snv.md` 段 P144 の C5F-K64**（2026-12-05 採用・盲検で「k64のほうが良さそう」・採用の記録は `results/snv_p144/verdict.yaml`。段 P138 の C5F（2026-12-03）から変換網の符号の次元だけを 32 → 64 に替えた形。その前の製品は段 P126 の `K3G-v4`）:
+  1. **前段＋瞬時マスク門**（`p_gate.rs`・`p_front.rs`・`results/snv_p126_gate_export`）: 定数は段 P126 と同じ（`W_YIN = 600`・`ENV_CAP_MS = 7.5`・`TAU_UV_HZ = 500`・`inst_mask = true`・`thr = 0.8`・`hyst = [40, 100]`）。門が開いても高さを myin に切り替えない（`SNV_GATE_IF0=none`）。
+  2. **高さと有声の読み = 前段 v5_veto**（`p_f0v5.rs`）: 学習した因果の追跡器 `t5`（`results/snv_p133_t5/last.pt`・有声の閾 0.8・先読み 0）の読み。追跡器が製品の v4 の読みの倍（+1200 ± 150 セント）を出したフレームだけ v4 の値に替える（倍読みの拒否）。追跡器の重みは K3G の書き出しに同梱（`cfg.f0 = v5_veto`・`f0v5.*`）され、`SnvStream::load` が manifest を見て自動で選ぶ。
+  3. **変換網**（`k3g_model.rs`・`p30_model.rs`・`p_fixenv.rs`・`results/snv_p144_k3g16kv_f0_export` = `snv_p144{a,b,e}_c`）: 符号（CPC → PCA 64 次元 → 白化と符号帳への縮小）と回路 3 組の平均＋錨フォールバック、重み・注意 KV ともに f16、`target_v4 = true`。PCA の次元は書き出しの P の列の数から読む（`p30_model.rs` の `Play.pk`）。
+  4. **出力部 `snv_p123_s` ＋ 出力の番**（`rvoc.rs`・`out_guard.rs`・`results/snv_p123_s/export_20k`）: `delay = 480`・因果 3 点包絡平滑 `env_smooth = 0.25`・尖頭値保護 `out_guard`。
+  - `lightvc_core::snv_stream::SnvStream` が 48 kHz・240 サンプル（5 ms）単位・**4 スレッド並列**（関門 S 最悪 `p99 = 4.41 / 4.38 ms < 5.0 ms`・既定の経路・2026-12-05 の Linux 開発機）で流し、アルゴリズム遅延は `HOP + DELAY = 720` サンプル（`15.0 ms`）。GUI・CLAP/VST3・CLI 全て共通。
+  - **既知の外れ（オーナーが知った上で採用）**: 漏れ `ff216` が C5F の `0.125` から `0.144`（線 `0.15` の内）。高さの追跡の物差し `p108` の本物の男声の跳び（聴き比べの 4 人で 7.3 回 / 秒・線 1.5）と無音の誤有声（0.151・線 0.10）。devA の 60 人では跳び 0.97（製品 v4）対 1.20 回 / 秒。
+  - `training/snv_p0_front.py` の既定環境変数は旧 v3 互換のままなので、PyTorch 側で現行製品を測る・書き出すときは必ず `SNV_F0V4=1 SNV_WIN_CAP_MS=7.5 SNV_W_YIN=600 SNV_TAU_UV=500 SNV_F0V5=results/snv_p133_t5/last.pt SNV_F0V5_VETO=1 SNV_GATE_IF0=none SNV_FEAT=data/snv_p_feat_v5t5f` を付ける。追跡器の網を PyTorch で読むときは 1 スレッドの CPU（スレッド数で丸めが相対 1e-6 変わり、保存の特徴と 1 bit 合わなくなる）。
 - **PyTorch と Rust の完全一致**: `manifest.json` のテンソル名 ＝ PyTorch `state_dict` 名 ＝ Rust 読み込み名。書き出しスクリプトは `training/export_snv_gate.py`・`export_snv_k3g.py`・`export_rvoc.py`・`export_pfront.py`・`export_snv_model.py`・`export_snv_p30.py`・`export_snv_stream.py`。変更時は両方更新し一致試験（`cargo test --release -p lightvc-core --features model-tests`）を通す。
 - **VC teacher 蒸留は禁止**（別 VC の変換音声を target にしない）。
 - **補助モデルは評価の物差し・参考値まで**（オーナー判断 2026-11-01「既存アルゴリズムはベンチマークの参考値にしても良いが、直接教師にしない」）。WavLM-SV / ECAPA / ASR / PESQ / UTMOS 等を学習損失・蒸留・表現監督に直接使わない（使う案は事前にオーナー確認必須）。推論時依存にもしない。
   - **例外（オーナー判断 2026-11-29「補助的なものだから例外」）**: 入力のノイズ除去 RNNoise（`nnnoiseless`・BSD-3-Clause・`crates/lightvc-app/src/denoise.rs`）は、利用者が選んだときだけ変換の前に掛ける補助の前処理として推論時に使ってよい（既定は切）。学習・評価には使わない。
+  - **例外（オーナー判断 2026-12-01・`current/paper_snv.md` §9 O45）**: 前段の高さと有声の追跡に限り、合成の声の上で `harvest` の読みを教師にした因果の網を学んでよい（描画器は既に `harvest` の読みで学んでいる）。本物の音声を学習に使わないのは不変。製品の追跡器 `t5` はこの例外で学んだ網。
 - **Irodori-TTS は学習データ生成とプリセット作成専用**。推論・登録経路に入れない。実在人物の声は本人同意がある場合のみ目標にする。
 
 ## Engineering Lessons (実装・学習で踏んだ急所 — 再発防止)
@@ -151,9 +154,9 @@ cargo run -p lightvc-xtask -- package                  # bundle + CLI + 3重み 
 - **命名**: `snv_<段>`＝`paper_snv.md` の段の走行／`diag_`＝診断専用（製品判定に引用しない）／`*_smoke`＝動作確認のみ。
 - **寿命と削除台帳**: smoke は当日中に削除。負け腕・採用確定後の勝ち腕の中間 `snap/` は整理してよいが、**削除前に必ず `pgrep -f train` で走行中ジョブを確認し、`results/DELETED_<date>.txt` に一覧を追記する**（不可逆のため）。`RESEARCH.md`・`paper_snv.md` が参照する証拠（耳軸測定・帰属 json/wav）は消さない。
 - **消してはならない書き出しと元チェックポイント**:
-  - 現行製品既定（モデルの試験もこの fixture を読む）: `results/snv_p126_gate_export`・`results/snv_p126_k3g16kv_export`・`results/snv_p123_s/export_20k`・`results/pfront_export_p124`（前段 v4_dual の一致）
-  - 旧製品・旧経路（2026-11-28 に試験から外した。消すかはオーナーの判断待ちなので、それまで消さない）: `results/snv_p45_gate_t80_export`・`results/snv_p45_gate_t80_export_v3`・`results/snv_k3g_export`・`results/snv_k3g16_export`・`results/snv_k3g16kv_export`・`results/rvoc3hi/export_330k`・`results/pfront_export`・`results/pfront_export_p100`・`results/p_model_export`・`results/snv_p30_export`・`results/snv_stream_export`
-  - 書き出し元の重み: `results/snv_p126_gate_i80/last.pt`・`results/snv_p45_mask/last.pt`・`results/snv_p125{a,b,e}_c/last.pt`・`results/snv_p125{a,b,e}_cpc/{last.pt,pca_c.npy,codebook_k128.npz}`・`results/snv_p123_s/snap/ema_20k.pt`・`results/snv_p11_r/last.pt`・`results/rvoc3hi/snap/ema_330k.pt`
+  - 現行製品既定（モデルの試験もこの fixture を読む）: `results/snv_p126_gate_export`・`results/snv_p144_k3g16kv_f0_export`（K3G + 同梱の追跡器）・`results/snv_p123_s/export_20k`・`results/pfront_export_p124`（前段 v4_dual の一致・拒否が v4 の読みを使う）・`results/pfront_export_p138_v5f`（前段 v5_veto の一致）・`results/snv_p138_f0v5_export`（追跡器の単体の一致）
+  - 旧製品・旧経路（2026-11-28 / 12-03 に試験から外した。消すかはオーナーの判断待ちなので、それまで消さない）: `results/snv_p126_k3g16kv_export`（段 P126 の K3G-v4）・`results/snv_p138_k3g16kv_f0_export`（段 P138 の C5F）・`results/snv_p138_k3g16kv_export`（追跡器を同梱しない候補の書き出し）・`results/pfront_export_p138_v5`・`results/snv_p45_gate_t80_export`・`results/snv_p45_gate_t80_export_v3`・`results/snv_k3g_export`・`results/snv_k3g16_export`・`results/snv_k3g16kv_export`・`results/rvoc3hi/export_330k`・`results/pfront_export`・`results/pfront_export_p100`・`results/p_model_export`・`results/snv_p30_export`・`results/snv_stream_export`
+  - 書き出し元の重み: `results/snv_p126_gate_i80/last.pt`・`results/snv_p45_mask/last.pt`・`results/snv_p144{a,b,e}_c/last.pt`・`results/snv_p144/{pca_c64_{a,b,e}.npy,codebook_k128_{a,b,e}.npz}`・`results/snv_p133{a,b,e}_c/last.pt`・`results/snv_p133{a,b,e}_cpc/{last.pt,pca_c.npy,codebook_k128.npz}`・`results/snv_p133_t5/last.pt`（追跡器）・`results/snv_p125{a,b,e}_c/last.pt`・`results/snv_p125{a,b,e}_cpc/{last.pt,pca_c.npy,codebook_k128.npz}`・`results/snv_p123_s/snap/ema_20k.pt`・`results/snv_p11_r/last.pt`・`results/rvoc3hi/snap/ema_330k.pt`
 
 ## Known Issues
 

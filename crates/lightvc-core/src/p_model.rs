@@ -175,6 +175,7 @@ pub(crate) fn f32_of(h: u16) -> f32 {
 }
 
 /// 重みの行列 [rows][n](f32 か f16・段 P94)。f16 は読むときに f32 へ広げ、f32 の経路と同じ順で足す(= f16 に丸めた f32 の重みと 1 bit 同じ)。
+#[derive(Clone)]
 pub(crate) struct Wm {
     f: Vec<f32>,
     h: Vec<u16>,

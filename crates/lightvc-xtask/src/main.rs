@@ -93,8 +93,8 @@ fn package() -> anyhow::Result<()> {
     for (rel, dst) in [
         ("results/snv_p126_gate_export/manifest.json", "models/front_gate/manifest.json"),
         ("results/snv_p126_gate_export/weights.bin", "models/front_gate/weights.bin"),
-        ("results/snv_p126_k3g16kv_export/manifest.json", "models/k3g/manifest.json"),
-        ("results/snv_p126_k3g16kv_export/weights.bin", "models/k3g/weights.bin"),
+        ("results/snv_p144_k3g16kv_f0_export/manifest.json", "models/k3g/manifest.json"),
+        ("results/snv_p144_k3g16kv_f0_export/weights.bin", "models/k3g/weights.bin"),
         ("results/snv_p123_s/export_20k/manifest.json", "models/rvoc3hi/manifest.json"),
         ("results/snv_p123_s/export_20k/weights.bin", "models/rvoc3hi/weights.bin"),
         ("NOTICE", "NOTICE"),

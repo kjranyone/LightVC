@@ -102,7 +102,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
     fn parity_with_python_fixed_env() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p126_k3g16kv_export");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p144_k3g16kv_f0_export");
         if !dir.join("fixture/fenv.f32").exists() {
             eprintln!("skip: {} が無い(training/export_snv_k3g.py)", dir.display());
             return;

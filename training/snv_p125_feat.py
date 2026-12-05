@@ -17,8 +17,9 @@ import snv_p1_eval as EV
 ROOT = Path(__file__).resolve().parent.parent
 SRC = {"": ROOT / "data/snv_p_feat", "x16": ROOT / "data/snv_p_feat_x16"}
 ST = {"": ROOT / "data/snv_p_feat_st", "x16": ROOT / "data/snv_p_feat_st_x16"}
-OUT = {"": ROOT / "data/snv_p_feat_v4", "x16": ROOT / "data/snv_p_feat_x16_v4"}
-OUT_ST = {"": ROOT / "data/snv_p_feat_st_v4", "x16": ROOT / "data/snv_p_feat_st_x16_v4"}
+VER = os.environ.get("SNV_FEAT_VER") or (("v5f" if os.environ.get("SNV_F0V5_VETO") else "v5") if os.environ.get("SNV_F0V5") else "v4")
+OUT = {"": ROOT / f"data/snv_p_feat_{VER}", "x16": ROOT / f"data/snv_p_feat_x16_{VER}"}
+OUT_ST = {"": ROOT / f"data/snv_p_feat_st_{VER}", "x16": ROOT / f"data/snv_p_feat_st_x16_{VER}"}
 CONST = {"WIN_CAP_MS": 7.5, "W_YIN": 600, "TAU_UV_HZ": 500.0, "WIN_K": 3.0, "CT_MODE": ""}
 
 
@@ -93,10 +94,12 @@ def main() -> int:
     for q in bad[:20]:
         print(q)
     man = {"stage": "P125", "what": "前段 v4(f0_net + f_ep)で読み直した特徴(training/snv_p125_feat.py)", "const": CONST | {"F0_MODE": "v4_dual"}, "front_default": "data/snv_p_feat/front.json"}
+    if VER.startswith("v5"):
+        man = {"stage": "P137" if VER == "v5f" else "P133", "what": ("前段 v5 + 倍読みの拒否(追跡器の読みが製品 v4 の読みの倍のフレームだけ v4 の値に替える)で読み直した特徴" if VER == "v5f" else "前段 v5(学習した因果の追跡器の読み 1 本)で読み直した特徴") + "(training/snv_p125_feat.py)", "const": CONST | {"F0_MODE": "v5_veto" if VER == "v5f" else "v5_net", "F0V5": os.environ["SNV_F0V5"], "F0V5_THR": float(os.environ.get("SNV_F0V5_THR", "0.8"))}, "front_default": "data/snv_p_feat/front.json"}
     for g in ("", "x16"):
         for root in (OUT[g], OUT_ST[g]):
             if root.exists():
-                (root / "front_v4.json").write_text(json.dumps(man, ensure_ascii=False, indent=1))
+                (root / f"front_{VER}.json").write_text(json.dumps(man, ensure_ascii=False, indent=1))
     xm = SRC["x16"] / "manifest.json"
     if OUT["x16"].exists() and xm.exists():
         (OUT["x16"] / "manifest.json").write_text(xm.read_text())

@@ -13,10 +13,10 @@ use crate::p30_model::{at, CConv};
 use crate::prof::prof;
 use crate::fft::fft;
 
-const CH: usize = 256;
+pub(crate) const CH: usize = 256;
 const NFFT: usize = 2048;
 const NFFT2: usize = 512;
-const D_IN: usize = 256;
+pub(crate) const D_IN: usize = 256;
 pub const NB: usize = NFFT / 2 + 1;
 
 fn layer_norm(h: &[f32], w: &[f32], b: &[f32], eps: f64, out: &mut [f32]) {
@@ -36,8 +36,12 @@ fn gelu(v: &mut [f32]) {
     }
 }
 
-fn sigmoid(z: f32) -> f64 {
+pub(crate) fn sigmoid(z: f32) -> f64 {
     1.0 / (1.0 + (-(z as f64)).exp())
+}
+
+fn key(p: &str, n: &str) -> String {
+    if p.is_empty() { n.to_string() } else { format!("{p}.{n}") }
 }
 
 /// 帯の行列 fb [nb][bands](PyTorch の Pw @ fb)を [bands][nb] と各帯の非 0 の範囲に。
@@ -60,7 +64,8 @@ fn bands(fb: &[f32], nb: usize) -> (Vec<f32>, Vec<(usize, usize)>) {
 }
 
 /// train_snv_sep.Front: 左寄せの Hann 2048 と 512 のパワー → 帯(線形 64 + mel 160 | mel 32)→ log(· + 1e-6) / 4。
-struct NetFront {
+#[derive(Clone)]
+pub(crate) struct NetFront {
     win: Vec<f64>,
     win2: Vec<f64>,
     fb: Vec<f32>,
@@ -71,8 +76,8 @@ struct NetFront {
 }
 
 impl NetFront {
-    fn new(ts: &Tensors, p: &str, eps: f64) -> Result<Self> {
-        let g = |n: &str| ts.get(&format!("{p}.front.{n}"));
+    pub(crate) fn new(ts: &Tensors, p: &str, eps: f64) -> Result<Self> {
+        let g = |n: &str| ts.get(&key(p, &format!("front.{n}")));
         let ((win, sw), (win2, sw2), (fb, sf), (fb2, sf2)) = (g("win")?, g("win2")?, g("fb")?, g("fb2")?);
         ensure!(sw == [NFFT] && sw2 == [NFFT2] && sf[0] == NB && sf2[0] == NFFT2 / 2 + 1 && sf[1] + sf2[1] == D_IN, "{p}.front の形");
         let ((fb, rng), (fb2, rng2)) = (bands(&fb, NB), bands(&fb2, NFFT2 / 2 + 1));
@@ -84,7 +89,7 @@ impl NetFront {
     }
 
     /// 直近 NFFT サンプル → 特徴 [D_IN]。
-    fn run(&self, raw: &[f32], out: &mut [f32], re: &mut [f64], im: &mut [f64]) {
+    pub(crate) fn run(&self, raw: &[f32], out: &mut [f32], re: &mut [f64], im: &mut [f64]) {
         let mut o = 0;
         for (n, win, fb, rng) in [(NFFT, &self.win, &self.fb, &self.rng), (NFFT2, &self.win2, &self.fb2, &self.rng2)] {
             let nb = n / 2 + 1;
@@ -106,8 +111,9 @@ impl NetFront {
     }
 }
 
-/// train_snv_mask.MaskNet の inp 以降(段 = LayerNorm → 因果の膨張畳み込み k3 → GELU → 1×1 → 残差)。状態 = 段ごとの LayerNorm の出力の環。
-struct MaskNet {
+/// train_snv_mask.MaskNet の inp 以降(段 = LayerNorm → 因果の膨張畳み込み k3 → GELU → 1×1 → 残差)。状態 = 段ごとの LayerNorm の出力の環。入力の幅 d_in は 8 の倍数へ 0 埋め(p_f0v5 も使う)。
+#[derive(Clone)]
+pub(crate) struct MaskNet {
     inp: CConv,
     ln: Vec<(Vec<f32>, Vec<f32>)>,
     conv: Vec<CConv>,
@@ -123,22 +129,22 @@ struct MaskNet {
 }
 
 impl MaskNet {
-    fn new(ts: &Tensors, p: &str, dils: &[usize], eps: f64) -> Result<Self> {
-        let cv = |n: &str, d: usize| CConv::new(ts, &format!("{p}.{n}"), d, 0);
-        let ln = |n: &str| -> Result<(Vec<f32>, Vec<f32>)> { Ok((ts.get(&format!("{p}.{n}.weight"))?.0, ts.get(&format!("{p}.{n}.bias"))?.0)) };
-        let (_, si) = ts.get(&format!("{p}.inp.weight"))?;
-        ensure!(si == [CH, D_IN, 1], "{p}.inp {si:?}");
+    pub(crate) fn new(ts: &Tensors, p: &str, d_in: usize, dils: &[usize], eps: f64) -> Result<Self> {
+        let cv = |n: &str, d: usize| CConv::new(ts, &key(p, n), d, 0);
+        let ln = |n: &str| -> Result<(Vec<f32>, Vec<f32>)> { Ok((ts.get(&key(p, &format!("{n}.weight")))?.0, ts.get(&key(p, &format!("{n}.bias")))?.0)) };
+        let (_, si) = ts.get(&key(p, "inp.weight"))?;
+        ensure!(si == [CH, d_in, 1], "{p}.inp {si:?}");
         let conv = dils.iter().enumerate().map(|(i, &d)| cv(&format!("blocks.{i}.conv"), d)).collect::<Result<Vec<_>>>()?;
         let ring = conv.iter().map(CConv::ring).collect();
         Ok(Self {
-            inp: cv("inp", 1)?, ln: (0..dils.len()).map(|i| ln(&format!("blocks.{i}.ln"))).collect::<Result<Vec<_>>>()?, conv,
+            inp: CConv::new(ts, &key(p, "inp"), 1, d_in.next_multiple_of(8))?, ln: (0..dils.len()).map(|i| ln(&format!("blocks.{i}.ln"))).collect::<Result<Vec<_>>>()?, conv,
             out: (0..dils.len()).map(|i| cv(&format!("blocks.{i}.out"), 1)).collect::<Result<Vec<_>>>()?, lnf: ln("ln")?, head: cv("head", 1)?, eps, ring,
             h: vec![0.0; CH], z: vec![0.0; CH], tmp: vec![0.0; CH], t: 0,
         })
     }
 
-    /// 1 フレーム: 特徴 [D_IN] → out があれば head の出力(head は状態を持たないので要るときだけ)。
-    fn step(&mut self, x: &[f32], out: Option<&mut [f32]>) {
+    /// 1 フレーム: 特徴 [d_in を 8 の倍数へ 0 埋め] → out があれば head の出力(head は状態を持たないので要るときだけ)。
+    pub(crate) fn step(&mut self, x: &[f32], out: Option<&mut [f32]>) {
         let t = self.t;
         self.inp.one(x, &mut self.h);
         for i in 0..self.conv.len() {
@@ -175,6 +181,7 @@ pub struct Gate {
     zm: Vec<f32>,
     w: Vec<f64>,
     open: bool,
+    mon: bool,
     c_on: usize,
     c_off: usize,
     re: Vec<f64>,
@@ -217,8 +224,8 @@ impl Gate {
         ensure!(front.same(&NetFront::new(&ts, "mask", leps)?), "門の網と重みの網の前段の窓と帯が違う");
         let inst_mask = cfg.get("inst_mask").and_then(|v| v.as_bool()).unwrap_or(false);
         Ok(Some(Self {
-            front, g: MaskNet::new(&ts, "gate", &dils("gate_dil")?, eps)?, m: MaskNet::new(&ts, "mask", &dils("mask_dil")?, eps)?, on: hy[0], off: hy[1], thr: num("thr")?, gamma: num("gamma")?, inst_mask,
-            raw: vec![0.0; NFFT], feat: vec![0.0; D_IN], zg: vec![0.0; 1], zm: vec![0.0; NB], w: vec![1.0; NB], open: false, c_on: 0, c_off: 0, re: vec![0.0; NFFT], im: vec![0.0; NFFT], team: None,
+            front, g: MaskNet::new(&ts, "gate", D_IN, &dils("gate_dil")?, eps)?, m: MaskNet::new(&ts, "mask", D_IN, &dils("mask_dil")?, eps)?, on: hy[0], off: hy[1], thr: num("thr")?, gamma: num("gamma")?, inst_mask,
+            raw: vec![0.0; NFFT], feat: vec![0.0; D_IN], zg: vec![0.0; 1], zm: vec![0.0; NB], w: vec![1.0; NB], open: false, mon: false, c_on: 0, c_off: 0, re: vec![0.0; NFFT], im: vec![0.0; NFFT], team: None,
         }))
     }
 
@@ -243,6 +250,7 @@ impl Gate {
             self.open = false;
         }
         let mask_on = self.open || (self.inst_mask && p_g >= self.thr);
+        self.mon = mask_on;
         if !both {
             prof!(MASK_NET, self.m.step(&self.feat, if mask_on { Some(&mut self.zm) } else { None }));
         }
@@ -259,6 +267,11 @@ impl Gate {
     /// 門の網と重みの網を 2 つのスレッドで並べる(重みの網の頭は門が閉じていても計算する・状態を持たないので出力は 1 bit 同じ)。
     pub fn enable_parallel(&mut self) {
         self.team = Some(Team::new(2));
+    }
+
+    /// 直前のブロックの step の戻り値(重みを掛けるフレームなら重み)。
+    pub fn mask(&self) -> Option<&[f64]> {
+        self.mon.then_some(self.w.as_slice())
     }
 
     /// 直前のブロックの門のロジット・開いているか。

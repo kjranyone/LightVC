@@ -207,6 +207,16 @@ def _extend_net(f0: np.ndarray, best: np.ndarray, raw: np.ndarray, dn8: np.ndarr
 
 
 def f0_dual_track(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if os.environ.get("SNV_F0V5"):
+        import snv_f0v5
+        f, _, bn = snv_f0v5.veto(x, f0_dual_v4(x)[1]) if os.environ.get("SNV_F0V5_VETO") else snv_f0v5.track(x)
+        if os.environ.get("SNV_F0V5_MED3"):
+            f = snv_f0v5.med3(f)
+        return f, f.clone(), bn
+    return f0_dual_v4(x)
+
+
+def f0_dual_v4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     xc = x.detach().cpu()
     Tn = P.n_frames(xc.shape[-1])
     xl = P.lowpass(xc).double()

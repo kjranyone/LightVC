@@ -5,8 +5,9 @@ Model weights
 The weights are not stored in this repository. `cargo run -p lightvc-xtask -- package`
 copies three exported parts into models/ of the distribution:
 
-  - models/front_gate — front end v4_dual (fixed mel filterbank, DCT matrix and
-    causal dual pitch tracker; signal processing) plus a gate network and a
+  - models/front_gate — front end (fixed mel filterbank, DCT matrix and a causal
+    signal-processing pitch tracker, which now only arbitrates octave errors of the
+    learned pitch tracker carried in models/k3g) plus a gate network and a
     time-frequency mask network with instantaneous mask activation
     (checkpoint snv_p126_gate_i80: gate from snv_p40_gate_t80, mask from snv_p45_mask).
     Trained on mixtures of
@@ -20,7 +21,7 @@ copies three exported parts into models/ of the distribution:
         are listed in ATTRIBUTION_SOURCES.md. No source audio is distributed.
 
   - models/k3g — three content encoders and circuits whose outputs are averaged
-    (checkpoints snv_p125a_c, snv_p125b_c and snv_p125e_c; the frame-wise weights
+    (checkpoints snv_p144a_c, snv_p144b_c and snv_p144e_c; the frame-wise weights
     and the attention keys and values are stored as 16-bit floats). Trained only on
     speech generated with Irodori-TTS-v4.1-Small (Aratako; MIT): 564 fictional voices
     (VoiceDesign, made from text descriptions; no recording of a real person was used
@@ -29,6 +30,18 @@ copies three exported parts into models/ of the distribution:
     saw WORLD re-synthesized and recording-chain versions of that speech.
     The sentences were taken from the transcripts of a non-public speech dataset,
     which is not distributed.
+    models/k3g also carries a learned causal pitch and voicing tracker (checkpoint
+    snv_p133_t5) used by the front end: its reading replaces the signal-processing
+    pitch tracker, except in frames where it reads twice the signal-processing
+    tracker's pitch, where the latter's value is used. The tracker was trained on
+    mixtures of speech generated with Irodori-TTS-v4.1-Small (Aratako; MIT) by the
+    fictional voices above and real non-speech audio (music, noise, hand and object
+    sounds) from MUSAN, the Free Music Archive and FSD50K (development split),
+    limited to CC0, Public Domain and CC BY sources with speech removed, with
+    resampled (slowed-down) and low-cut versions of the inputs. Its pitch and
+    voicing targets were read from the clean generated speech with the Harvest
+    estimator of WORLD (M. Morise; modified BSD). No recording of real speech was
+    used to train it.
 
   - models/rvoc3hi — vocoder snv_p123_s (step 20000), fine-tuned from rvoc3hi
     (step 330000) on speech and non-verbal vocalizations generated with

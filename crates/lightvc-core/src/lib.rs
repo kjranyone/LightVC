@@ -1,6 +1,6 @@
 //! LightVC core inference library.
 //!
-//! paper_snv の製品経路(段 P126 の K3G-v4): 48 kHz・240 サンプルのブロック → 門と瞬時重みつきの前段 v4_dual(p_gate・p_front)→ 符号と回路の 3 組の平均と錨(k3g_model・p30_model・p_fixenv)→ 出力部 snv_p123_s(rvoc・DELAY 480)→ 出力の番(out_guard)。
+//! paper_snv の製品経路(段 P144 の C5F-K64・2026-12-05 採用): 48 kHz・240 サンプルのブロック → 門と瞬時重みつきの前段(p_gate・p_front)・高さと有声は学習した因果の追跡器 t5 に製品の v4 の読みでの倍読みの拒否を重ねた v5_veto(p_f0v5・重みは K3G の書き出しに同梱)→ 符号と回路の 3 組 snv_p144{a,b,e}_c(符号の次元 64)の平均と錨(k3g_model・p30_model・p_fixenv)→ 出力部 snv_p123_s(rvoc・DELAY 480)→ 出力の番(out_guard)。
 //! 入口は `snv_stream::SnvStream`。他のモジュールはその依存。
 
 pub mod affinity;
@@ -9,6 +9,7 @@ pub mod fft;
 pub mod k3g_model;
 pub mod nvoc;
 pub mod out_guard;
+pub mod p_f0v5;
 pub mod p_fixenv;
 pub mod p_front;
 pub mod p_gate;

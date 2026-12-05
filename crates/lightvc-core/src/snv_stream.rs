@@ -1,4 +1,4 @@
-//! paper_snv の製品経路(段 P・製品の既定は段 P126): 48 kHz・240 サンプルのブロック → 前段(p_front・定数と F0_MODE は書き出しから)→ 模型 → 出力部(rvoc・snv_p123_s / rvoc3hi)→ 240 サンプル。
+//! paper_snv の製品経路(段 P・製品の既定は段 P144 の C5F-K64 = 門の書き出し snv_p126_gate_export + 追跡器を同梱した K3G snv_p144_k3g16kv_f0_export + snv_p123_s): 48 kHz・240 サンプルのブロック → 前段(p_front・定数と F0_MODE は書き出しから)→ 模型 → 出力部(rvoc・snv_p123_s / rvoc3hi)→ 240 サンプル。
 //! 模型は書き出しの manifest の cfg.kind で選ぶ: kind なし = 製品の既定 E / C(p_model・P11)・"p30" = 研究の基準の型 snv_p30_c(p30_model)・
 //! "k3g" = 研究の候補 K3G(k3g_model = p30 の型の組の平均 + 門が開いたフレームの錨・固定の窓の包絡 p_fixenv を読む組は源と登録の波形からその包絡も作る)。
 //! 前段も書き出しの manifest の cfg.kind で選ぶ: kind なし = 前段 v3・"gate" = 門と重みつきの前段(p_gate・研究の形 +mask:<門>)。門は源と操作者の登録だけに掛け、目標の参照は前段 v3(snv_p1_eval.System.prep)。
@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::affinity::Team;
 use crate::k3g_model::K3gModel;
 use crate::nvoc::{DELAY, HOP, N_MEL};
 use crate::out_guard::{speech_level, OutGuard, P_NOMINAL};
+use crate::p_f0v5::{veto, F0V5Frame, F0V5};
 use crate::p_fixenv::{FixEnv, D_ENV};
 use crate::p_front::{PFrame, PFront};
 use crate::p_gate::Gate;
@@ -136,8 +138,75 @@ impl Model {
     }
 }
 
+/// 前段 v5(選んだときだけ・p_f0v5): 追跡器・倍読みの拒否・門と並べる組(rank 0 = 門・1 = 追跡器・2 = 拒否に使う v4 の読み)。
+struct V5 {
+    fresh: F0V5,
+    veto: bool,
+    trk: F0V5,
+    team: Option<Team>,
+}
+
+/// 門・追跡器・v4 の読みを別のスレッドで並べるときの生のポインタ(互いに素な状態と出力・Team::run の前後で同期)。
+struct V5Job(*mut Gate, *mut F0V5, *mut PFront, *const f32, *mut F0V5Frame, *mut f32);
+
+unsafe impl Sync for V5Job {}
+
+impl V5Job {
+    unsafe fn run(&self, r: usize) {
+        unsafe {
+            let x = std::slice::from_raw_parts(self.3, HOP);
+            match r {
+                0 => {
+                    (*self.0).step(x);
+                }
+                1 => *self.4 = (*self.1).step(x),
+                _ => {
+                    (*self.2).push(x);
+                    *self.5 = (*self.2).track_voc();
+                }
+            }
+        }
+    }
+}
+
+impl V5 {
+    fn team(veto: bool, par: usize) -> Option<Team> {
+        (par >= 4).then(|| Team::new(2 + usize::from(veto)))
+    }
+
+    /// 門と前段の 1 ブロック(門のある前段で組があれば、門・追跡器・v4 の読みを並べる・出力は逐次と 1 bit 同じ)。
+    fn block(&mut self, gate: Option<&mut Gate>, front: &mut PFront, x: &[f32]) -> PFrame {
+        match (self.team.as_ref(), gate) {
+            (Some(team), Some(g)) => {
+                let (mut tf, mut fv) = (F0V5Frame { f0: 0.0, b: 1.0 }, 0.0f32);
+                let job = V5Job(g, &mut self.trk, front, x.as_ptr(), &mut tf, &mut fv);
+                prof!(GATE, team.run(&|r| unsafe { job.run(r) }));
+                prof!(FRONT, {
+                    let f = if self.veto {
+                        veto(tf.f0, fv)
+                    } else {
+                        front.push(x);
+                        tf.f0
+                    };
+                    front.finish(f, f, tf.b, g.mask())
+                })
+            }
+            (_, gate) => {
+                let m = prof!(GATE, gate.and_then(|g| g.step(x)));
+                prof!(FRONT, {
+                    let tf = self.trk.step(x);
+                    front.process_block_v5(x, m, tf.f0, tf.b, self.veto)
+                })
+            }
+        }
+    }
+}
+
 pub struct SnvStream {
     front_dir: PathBuf,
+    v5: Option<V5>,
+    model_f0: Option<String>,
+    par: usize,
     target_v4: bool,
     front: PFront,
     gate: Option<Gate>,
@@ -183,10 +252,19 @@ impl SnvStream {
         let exc = Excite::new(num("H_MAX")? as f32, num("H_ROLL")? as f32, num("K_MAX")? as usize, 1);
         let m_man: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(model.join("manifest.json")).context("model の manifest")?)?;
         let target_v4 = m_man.get("cfg").and_then(|g| g.get("target_v4")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let model_f0 = m_man.get("cfg").and_then(|g| g.get("f0")).and_then(|v| v.as_str()).map(str::to_string);
+        let front_p = PFront::load(front)?;
+        let v5 = match (model_f0.as_deref(), F0V5::load_bundled(model)?) {
+            (Some(k @ ("v5" | "v5_veto")), Some(t)) => {
+                anyhow::ensure!(k == "v5" || front_p.is_v4(), "倍読みの拒否は v4_dual の前段が要る");
+                Some(V5 { fresh: t.clone(), veto: k == "v5_veto", trk: t, team: None })
+            }
+            _ => None,
+        };
         let model = Model::load(model)?;
         let (fix, fix20) = (model.fixenv(), model.fix20());
         Ok(Self {
-            front_dir: front.to_path_buf(), target_v4, front: PFront::load(front)?, gate: Gate::load(front)?, fix, fix20, model, exc, voc: RVoc::load(voc)?, voc_delay, k: 0.0,
+            front_dir: front.to_path_buf(), v5, model_f0, par: 0, target_v4, front: front_p, gate: Gate::load(front)?, fix, fix20, model, exc, voc: RVoc::load(voc)?, voc_delay, k: 0.0,
             y: vec![0.0; D_Y], yc: vec![0.0; D_Y], a: vec![0.0; D_A], yo: vec![0.0; D_Y], cond: vec![0.0; D_COND], e: vec![0.0; 2 * HOP], noise: None, copy: false, guard: Some(OutGuard::default()), prog: [P_NOMINAL; 2], esm, esm_on: true, eh: None, ek: None, ek0: None, e1e: None, c0x: None,
         })
     }
@@ -197,10 +275,38 @@ impl SnvStream {
 
     /// 模型の網(P11 = E / C・p30 = C)を n スレッドに分け(n = 1・2・4・K3G は組を min(n, 組の数) スレッドに分ける)、描画器の最も重い残差ブロックをワーカーへ移す。
     pub fn enable_parallel(&mut self, n: usize) {
+        self.par = n;
+        if let Some(v) = self.v5.as_mut() {
+            v.team = V5::team(v.veto, n);
+        }
         self.model.enable_parallel(n);
         self.voc.enable_parallel();
         if let (true, Some(g)) = (n >= 2, self.gate.as_mut()) {
             g.enable_parallel();
+        }
+    }
+
+    /// 模型が学んだ高さの追跡(manifest の cfg.f0・無ければ書き出しの前段のまま = None)。Some("v5") / Some("v5_veto") の模型は、追跡器の同梱(cfg.f0v5_net)が無ければ enable_f0v5 を選ばないと登録を断る。
+    pub fn model_f0(&self) -> Option<&str> {
+        self.model_f0.as_deref()
+    }
+
+    /// 前段 v5 を別の書き出しから選ぶ(模型の書き出しに追跡器が同梱されていれば load が manifest の cfg.f0 どおりに自動で選ぶので呼ばなくてよい・呼べば差し替える):
+    /// dir = 追跡器の書き出し(training/export_snv_f0v5.py)・veto = 倍読みの拒否(v4_dual の前段が要る)。
+    /// 源・操作者の登録・目標の参照の全ての高さと有声が追跡器の読みになり、門が開いても myin に替えない。登録の前に呼ぶ。4 並列以上では追跡器(と拒否の v4 の読み)を門と並べる。
+    pub fn enable_f0v5(&mut self, dir: &Path, veto: bool) -> Result<()> {
+        anyhow::ensure!(!veto || self.front.is_v4(), "倍読みの拒否は v4_dual の前段が要る");
+        let t = F0V5::load(dir)?;
+        self.v5 = Some(V5 { fresh: t.clone(), veto, trk: t, team: V5::team(veto, self.par) });
+        Ok(())
+    }
+
+    /// 高さの追跡("front" = 書き出しの前段のまま・"v5" = 追跡器・"v5_veto" = 追跡器 + 倍読みの拒否)。
+    pub fn f0_kind(&self) -> &'static str {
+        match &self.v5 {
+            None => "front",
+            Some(v) if v.veto => "v5_veto",
+            Some(_) => "v5",
         }
     }
 
@@ -230,7 +336,11 @@ impl SnvStream {
 
     /// 発話の波形(48 kHz)を新しい前段(gated = 門も新しく通す)に通した特徴。固定の窓の包絡は門に依らず元の波形から(発話ごとに新しい流し)。
     fn analyze(&self, pcm: &[f32], gated: bool) -> Result<Utt> {
-        let mut fr = if gated || self.target_v4 { PFront::load(&self.front_dir)? } else { PFront::load_plain(&self.front_dir)? };
+        if let Some(k) = &self.model_f0 {
+            anyhow::ensure!(self.f0_kind() == k, "模型は前段 {k} の読みで学んだ(manifest の cfg.f0): 登録の前に enable_f0v5 で選ぶ(今は {})", self.f0_kind());
+        }
+        let mut fr = if gated || self.target_v4 || self.v5.is_some() { PFront::load(&self.front_dir)? } else { PFront::load_plain(&self.front_dir)? };
+        let mut trk = self.v5.as_ref().map(|v| (v.fresh.clone(), v.veto));
         let mut gt = if gated { Gate::load(&self.front_dir)? } else { None };
         let mut fx = self.fix.as_ref().map(FixEnv::fresh);
         let mut fx20 = if gated { self.fix20.as_ref().map(FixEnv::fresh) } else { None };
@@ -243,7 +353,13 @@ impl SnvStream {
         for tt in 0..t {
             let blk = &pcm[tt * HOP..(tt + 1) * HOP];
             let m = gt.as_mut().and_then(|g| g.step(blk));
-            let f = fr.process_block_masked(blk, m);
+            let f = match trk.as_mut() {
+                Some((t, veto)) => {
+                    let o = t.step(blk);
+                    fr.process_block_v5(blk, m, o.f0, o.b, *veto)
+                }
+                None => fr.process_block_masked(blk, m),
+            };
             v[tt] = to_y(&f, &mut yy).0;
             for c in 0..D_Y {
                 y[c * t + tt] = yy[c];
@@ -355,8 +471,13 @@ impl SnvStream {
     }
 
     fn block(&mut self, x: &[f32], out: &mut [f32]) {
-        let m = prof!(GATE, self.gate.as_mut().and_then(|g| g.step(x)));
-        let fr = prof!(FRONT, self.front.process_block_masked(x, m));
+        let fr = match self.v5.as_mut() {
+            None => {
+                let m = prof!(GATE, self.gate.as_mut().and_then(|g| g.step(x)));
+                prof!(FRONT, self.front.process_block_masked(x, m))
+            }
+            Some(v) => v.block(self.gate.as_mut(), &mut self.front, x),
+        };
         let open = self.gate_open();
         let gate_p = self.gate.as_ref().map_or(0.0, Gate::last_prob);
         let (v, lf) = to_y(&fr, &mut self.y);
@@ -454,8 +575,9 @@ impl SnvStream {
 mod tests {
     use super::*;
 
-    /// 製品の K3G-v4(段 P126)の書き出し。fixture_stream = 音楽なし(門が開かない)・fixture_stream_music = 音楽つき(門が開く)。
-    const P126: &str = "results/snv_p126_k3g16kv_export";
+    /// 製品(段 P144 の C5F-K64・2026-12-05 採用)の変換網の書き出し: K3G = snv_p144{a,b,e}_c(符号の次元 64)に追跡器 t5(前段 v5 + 倍読みの拒否)を同梱(training/export_snv_k3g.py --f0v5-embed)。
+    /// fixture_stream = 音楽なし・fixture_stream_music = 音楽つき(門が開く)。前段・K3G・描画器の 3 つのディレクトリだけで前段 v5_veto が選ばれる。
+    const PROD: &str = "results/snv_p144_k3g16kv_f0_export";
 
     fn root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -478,6 +600,9 @@ mod tests {
         let r = root();
         let p = |k: &str| r.join(sh[k].as_str().unwrap());
         let mut s = SnvStream::load(&front.map_or_else(|| p("front"), Path::to_path_buf), &p("model"), &p("voc")).unwrap();
+        if let Some(d) = sh.get("f0v5").and_then(|v| v.as_str()) {
+            s.enable_f0v5(&r.join(d), sh["f0_veto"].as_bool().unwrap()).unwrap();
+        }
         s.set_guard(false);
         s.set_env_smooth(sh["env_smooth"].as_f64().unwrap_or(0.0) > 0.0);
         s.set_semitones(sh["k"].as_f64().unwrap() as f32);
@@ -540,8 +665,8 @@ mod tests {
     /// 端から端の一致(Python の前段 → 模型 → 出力部と同じ波形)。strict = 波形を標本ごとの線で比べる範囲の終わり(None = 全部)。
     /// 門つきは最初に門が開くまでを標本ごとの線で、開いた後を Y の線と振幅のスペクトログラムの相対の差 < 1e-3 で比べる:
     /// 開いた後は重みの網の f32 の丸めで myin の高さが相対で最大 5.5e-6 ずれ、励起の位相に積もって波形が違う(RMS の 1.1 %・振幅のスペクトログラムは 2.0e-4)= 標本ごとの線は掛けない。
-    fn parity(fx: &Path, kind: &str, front: &str, strict: Option<usize>) {
-        let Some(sh) = open(fx) else { return };
+    fn parity(fx: &Path, kind: &str, front: &str, strict: Option<usize>) -> Option<(f64, f32)> {
+        let sh = open(fx)?;
         let mut s = build(fx, &sh, None);
         assert_eq!((s.model_kind(), s.front_kind()), (kind, front));
         s.set_noise_fixture(rd(&fx.join("noise.f32")));
@@ -559,17 +684,12 @@ mod tests {
             let ma = out[n..].iter().zip(&w[n..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             let sc = spec_conv(&out[n..], &w[n..]);
             eprintln!("端から端({kind}・前段 {front}): 門が開いた後({n} 標本〜)の振幅のスペクトログラムの相対の差 {sc:.2e}(線 1e-3)・波形 max 差 {ma:.3e}(RMS の {:.2} %・位相のずれ = 標本ごとの線は掛けない)", 100.0 * ma / rms);
-            sc
+            (sc, ma / rms)
         });
         assert!(ry < 2e-3, "Y の差 {ry}");
         assert!(md < 1e-3 * rms + 1e-5, "波形の差 {md}");
-        assert!(sc.is_none_or(|sc| sc < 1e-3), "門が開いた後の振幅のスペクトログラムの差 {sc:?}");
-    }
-
-    /// 門の書き出しの fixture の最初に門が開くフレーム。
-    fn first_open(d: &Path) -> usize {
-        let sh: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join("fixture/shapes.json")).unwrap()).unwrap();
-        sh.get("first_mask").and_then(|v| v.as_u64()).or_else(|| sh["transitions"].as_array().unwrap().iter().find(|v| v[1].as_u64() == Some(1)).and_then(|v| v[0].as_u64())).expect("開く遷移") as usize
+        assert!(sc.is_none_or(|(sc, _)| sc < 1e-3), "門が開いた後の振幅のスペクトログラムの差 {sc:?}");
+        sc
     }
 
     /// 出荷の関門: 未来不変性(実音声・入力の n 以降を別の実音声に差し替えて n より前の出力が 1 bit も動かない・n 以降が動く)・静的な遅延の台帳・RTF。
@@ -599,24 +719,6 @@ mod tests {
         assert!(ledger < 30.0);
     }
 
-    fn k3g_parity(d: &Path) {
-        let Some(sh_s) = open(&d.join("fixture_stream")) else {
-            return;
-        };
-        let front_dir = root().join(sh_s["front"].as_str().unwrap());
-        let gman: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(front_dir.join("manifest.json")).unwrap()).unwrap();
-        let inst = gman["cfg"].get("inst_mask").and_then(|v| v.as_bool()).unwrap_or(false);
-        let clean_strict = inst.then(|| {
-            let zg = rd(&front_dir.join("fixture/clean_gate_logit.f32"));
-            let thr = gman["cfg"]["thr"].as_f64().unwrap_or(0.5);
-            zg.iter().position(|&z| 1.0 / (1.0 + (-(z as f64)).exp()) >= thr).unwrap_or(zg.len()) * HOP
-        });
-        parity(&d.join("fixture_stream"), "k3g", "gate", clean_strict);
-        if open(&d.join("fixture_stream_music")).is_some() {
-            parity(&d.join("fixture_stream_music"), "k3g", "gate", Some(first_open(d) * HOP));
-        }
-    }
-
     fn k3g_gate(d: &Path) {
         let fm = d.join("fixture_stream_music");
         let Some(sm) = open(&fm) else { return };
@@ -626,24 +728,67 @@ mod tests {
         gate(&fm, "k3g", "gate", &[(on + off) / 2, on + 1, off + 1]);
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
-    fn parity_end_to_end_p126() {
-        k3g_parity(&root().join(P126));
+    /// 3 つのディレクトリで組むと前段 v5_veto が選ばれ、アルゴリズム遅延が 720 サンプルである事。fixture が無ければ None。
+    fn prod(name: &str) -> Option<(PathBuf, serde_json::Value)> {
+        let fx = root().join(PROD).join(name);
+        let sh = open(&fx)?;
+        assert!(sh.get("f0v5").is_none(), "製品の fixture に別ディレクトリの追跡器の指定が在る");
+        let p = |k: &str| root().join(sh[k].as_str().unwrap());
+        let s = SnvStream::load(&p("front"), &p("model"), &p("voc")).unwrap();
+        assert_eq!((s.f0_kind(), s.model_f0(), s.latency_samples(), SnvStream::LATENCY_SAMPLES), ("v5_veto", Some("v5_veto"), 720, 720));
+        Some((fx, sh))
     }
 
+    /// 端から端の一致。C の出力 Y の相対の差 < 2e-3・振幅のスペクトログラムの相対の差 < 1e-3 を、音楽なしと音楽つきの全体に掛ける。
+    /// 標本ごとの線(1e-3 × RMS + 1e-5)は掛けない: 高さが f32 の網(追跡器)の読みなので最初のフレームから相対で 1e-6 ほど PyTorch とずれ、励起の位相に積もる(門が開いた後の myin と同じ事情)。
+    /// 実測は音楽なしの最初の区間で波形の最大差 1.42e-4 = RMS の 0.12 %。粗い番として波形の最大差 < RMS の 1 % を置く。
     #[test]
     #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
-    fn ship_gate_p126() {
-        k3g_gate(&root().join(P126));
+    fn parity_end_to_end() {
+        for name in ["fixture_stream", "fixture_stream_music"] {
+            if prod(name).is_none() {
+                return;
+            }
+            let Some((sc, rel)) = parity(&root().join(PROD).join(name), "k3g", "gate", Some(0)) else { return };
+            eprintln!("製品({name}): 全体の振幅のスペクトログラムの相対の差 {sc:.2e}・波形の最大差 RMS の {:.3} %", 100.0 * rel);
+            assert!(rel < 1e-2, "{name}: 波形の最大差 RMS の {} %", 100.0 * rel);
+        }
     }
 
-    /// 並べた経路(模型の組・描画器のワーカー・門の網と重みの網)の出力が、逐次と 1 bit 同じ(音楽つきと音楽なし)。
+    /// 候補の書き出し(LVC_K3G_CAND)の端から端の一致と出荷の関門(parity_end_to_end・ship_gate と同じ線)。製品を替える前の確かめ:
+    /// LVC_K3G_CAND=results/<書き出し> cargo test --release -p lightvc-core --features model-tests cand_end_to_end -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore]
+    fn cand_end_to_end() {
+        let Some(d) = std::env::var_os("LVC_K3G_CAND").map(PathBuf::from) else { return };
+        for name in ["fixture_stream", "fixture_stream_music"] {
+            let fx = root().join(&d).join(name);
+            let Some(sh) = open(&fx) else { return };
+            let p = |k: &str| root().join(sh[k].as_str().unwrap());
+            let s = SnvStream::load(&p("front"), &p("model"), &p("voc")).unwrap();
+            assert_eq!((s.f0_kind(), s.latency_samples()), ("v5_veto", 720));
+            let Some((sc, rel)) = parity(&fx, "k3g", "gate", Some(0)) else { return };
+            eprintln!("候補({} {name}): 全体の振幅のスペクトログラムの相対の差 {sc:.2e}・波形の最大差 RMS の {:.3} %", d.display(), 100.0 * rel);
+            assert!(rel < 1e-2, "{name}: 波形の最大差 RMS の {} %", 100.0 * rel);
+        }
+        k3g_gate(&root().join(&d));
+    }
+
+    /// 出荷の関門(未来不変性と遅延の台帳)。
+    #[test]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
+    fn ship_gate() {
+        if prod("fixture_stream_music").is_some() {
+            k3g_gate(&root().join(PROD));
+        }
+    }
+
+    /// 並べた経路(模型の組・描画器のワーカー・門の網と重みの網・追跡器と v4 の読み)の出力が、逐次と 1 bit 同じ(音楽つきと音楽なし)。
     #[test]
     #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
     fn parallel_bit_identical() {
-        for fx in ["fixture_stream", "fixture_stream_music"].map(|n| root().join(P126).join(n)) {
-            let Some(sh) = open(&fx) else { continue };
+        for name in ["fixture_stream", "fixture_stream_music"] {
+            let Some((fx, sh)) = prod(name) else { continue };
             let x = rd(&fx.join("src_x.f32"));
             let mut outs = Vec::new();
             for par in [0usize, 2, 4] {
@@ -665,13 +810,16 @@ mod tests {
     }
 
     /// 関門 S(1 ブロックの p99 < 5 ms・4 並列)を、音楽つきと音楽なしで交互に LVC_S_N 回(既定 6)測る(段 P94)。LVC_K3G で別の書き出しを測る。
-    /// cargo test --release -p lightvc-core gate_s_k3g16 -- --ignored --nocapture --test-threads=1
+    /// cargo test --release -p lightvc-core --features model-tests gate_s_k3g16 -- --ignored --nocapture --test-threads=1
     #[test]
     #[ignore]
     fn gate_s_k3g16() {
+        gate_s(&std::env::var("LVC_K3G").unwrap_or_else(|_| PROD.to_string()));
+    }
+
+    fn gate_s(k3g: &str) {
         let n: usize = std::env::var("LVC_S_N").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
-        let k3g = std::env::var("LVC_K3G").unwrap_or_else(|_| P126.to_string());
-        let fxs = [(format!("{k3g} 音楽つき"), root().join(&k3g).join("fixture_stream_music")), (format!("{k3g} 音楽なし"), root().join(&k3g).join("fixture_stream"))];
+        let fxs = [(format!("{k3g} 音楽つき"), root().join(k3g).join("fixture_stream_music")), (format!("{k3g} 音楽なし"), root().join(k3g).join("fixture_stream"))];
         let mut worst: Vec<(f64, f64)> = vec![(0.0, 0.0); fxs.len()];
         for rep in 0..n {
             for (i, (name, fx)) in fxs.iter().enumerate() {
@@ -684,7 +832,7 @@ mod tests {
                 v.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let q = |p: f64| v[((v.len() - 1) as f64 * p) as usize];
                 let rtf = v.iter().sum::<f64>() / (v.len() as f64 * 5.0);
-                eprintln!("関門 S({name}・回 {rep}・並列 4): RTF {rtf:.3}・p50 {:.2} p95 {:.2} p99 {:.2} 最大 {:.2} ms", q(0.5), q(0.95), q(0.99), v[v.len() - 1]);
+                eprintln!("関門 S({name}・回 {rep}・並列 4・高さ {}): RTF {rtf:.3}・p50 {:.2} p95 {:.2} p99 {:.2} 最大 {:.2} ms", s.f0_kind(), q(0.5), q(0.95), q(0.99), v[v.len() - 1]);
                 worst[i] = (worst[i].0.max(q(0.99)), worst[i].1.max(rtf));
             }
         }
@@ -700,7 +848,7 @@ mod tests {
     fn dump_outputs() {
         let Some(dir) = std::env::var_os("LVC_DUMP").map(PathBuf::from) else { return };
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, fx) in [("p126", "fixture_stream"), ("p126_music", "fixture_stream_music")].map(|(n, f)| (n, root().join(P126).join(f))) {
+        for (name, fx) in [("prod", "fixture_stream"), ("prod_music", "fixture_stream_music")].map(|(n, f)| (n, root().join(PROD).join(f))) {
             let Some(sh) = open(&fx) else { continue };
             let x = rd(&fx.join("src_x.f32"));
             for par in [0usize, 4] {
@@ -724,7 +872,7 @@ mod tests {
     #[ignore]
     fn profile_k3g() {
         use crate::prof as pf;
-        let k3g = std::env::var("LVC_K3G").unwrap_or_else(|_| P126.to_string());
+        let k3g = std::env::var("LVC_K3G").unwrap_or_else(|_| PROD.to_string());
         for name in ["fixture_stream_music", "fixture_stream"] {
             let fx = root().join(&k3g).join(name);
             let Some(sh) = open(&fx) else { return };

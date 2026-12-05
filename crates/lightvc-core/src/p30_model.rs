@@ -15,7 +15,6 @@ use crate::prof::prof;
 
 const CH: usize = 256;
 const D_XP: usize = 32;
-const PK: usize = 32;
 const DILS: [usize; 6] = [1, 2, 4, 8, 16, 32];
 
 /// 環 [R][ci] の時刻 t の行(R = 2 の冪)。
@@ -25,6 +24,7 @@ pub(crate) fn at(len: usize, ci: usize, t: usize) -> Range<usize> {
 }
 
 /// 因果の Conv1d(左に (k−1)·d の 0 埋め・先読み 0・p_gate も使う): 重み [co][k·ci](列 = j·ci + c・タップ j = 時刻 t − (k−1−j)·d・ci は 0 埋めで ci_pad へ)。
+#[derive(Clone)]
 pub(crate) struct CConv {
     w: Wm,
     b: Vec<f32>,
@@ -179,7 +179,7 @@ impl Cpc {
     }
 }
 
-/// 登録の統計(登録の定数): mu [CH]・白くする行列 wm [PK][PK]・級の正規化の delta [級][PK]。
+/// 登録の統計(登録の定数): mu [CH]・白くする行列 wm [pk][pk]・級の正規化の delta [級][pk](pk = PCA の次元・書き出しの P の列の数)。
 pub(crate) struct Stat {
     pub(crate) mu: Vec<f32>,
     pub(crate) wm: Vec<f32>,
@@ -197,7 +197,7 @@ fn center(pt: &[f32], c: &[f32], mu: &[f32], d: &mut [f32], s: &mut [f32]) {
 /// 級の事後確率 γ_k(x) ∝ exp(−‖x − c_k‖² / (2 s2))(snv_cmn.posterior)。
 fn post(cb: &[f32], s2: f32, x: &[f32], p: &mut [f32]) {
     let mut mx = f32::NEG_INFINITY;
-    for (pk, ck) in p.iter_mut().zip(cb.chunks_exact(PK)) {
+    for (pk, ck) in p.iter_mut().zip(cb.chunks_exact(x.len())) {
         let d: f32 = x.iter().zip(ck).map(|(a, b)| (a - b) * (a - b)).sum();
         *pk = -d / (2.0 * s2);
         mx = mx.max(*pk);
@@ -264,6 +264,7 @@ fn inv_sqrt_sym(a: &[f64], n: usize) -> Vec<f32> {
 
 /// 演奏の読み(train_snv_p3.PlayW・遅れ 0 だけ): x = Wm·Pᵀ(c − mu)・x' = x − γ(x)·delta・a = proj(x')。
 struct Play {
+    pk: usize,
     pt: Vec<f32>,
     cb: Vec<f32>,
     s2: f32,
@@ -279,18 +280,19 @@ struct Play {
 impl Play {
     fn new(ts: &Tensors, p: &str, s2: f32, tau: f64, shrink: f64) -> Result<Self> {
         let (pm, sh) = ts.get(&format!("{p}.P"))?;
-        ensure!(sh == [CH, PK], "P {sh:?}");
-        let mut pt = vec![0.0f32; PK * CH];
+        ensure!(sh.len() == 2 && sh[0] == CH && sh[1] > 0, "P {sh:?}");
+        let pk = sh[1];
+        let mut pt = vec![0.0f32; pk * CH];
         for c in 0..CH {
-            for k in 0..PK {
-                pt[k * CH + c] = pm[c * PK + k];
+            for k in 0..pk {
+                pt[k * CH + c] = pm[c * pk + k];
             }
         }
         let (cb, sc) = ts.get(&format!("{p}.cb"))?;
-        ensure!(sc.len() == 2 && sc[1] == PK, "cb {sc:?}");
+        ensure!(sc.len() == 2 && sc[1] == pk, "cb {sc:?}");
         let (_, sp) = ts.get(&format!("{p}.proj.weight"))?;
-        ensure!(sp == [D_A, PK], "proj {sp:?}");
-        Ok(Self { pt, s2, tau, shrink, proj: Lin::new(ts, &format!("{p}.proj"))?, d: vec![0.0; CH], s: vec![0.0; PK], x: vec![0.0; PK], p: vec![0.0; sc[0]], cb })
+        ensure!(sp == [D_A, pk], "proj {sp:?}");
+        Ok(Self { pk, pt, s2, tau, shrink, proj: Lin::new(ts, &format!("{p}.proj"))?, d: vec![0.0; CH], s: vec![0.0; pk], x: vec![0.0; pk], p: vec![0.0; sc[0]], cb })
     }
 
     /// 登録(重み = 有声・PlayW.mean_of と snv_cmn.offsets): c [t][CH]・有声 [t]。
@@ -303,28 +305,29 @@ impl Play {
             }
         }
         let mu: Vec<f32> = mu.iter().map(|m| (m / n) as f32).collect();
-        let mut s = vec![0.0f32; t * PK];
-        let mut cov = vec![0.0f64; PK * PK];
-        for ((ct, &w), st) in c.chunks_exact(CH).zip(v).zip(s.chunks_exact_mut(PK)) {
+        let pk = self.pk;
+        let mut s = vec![0.0f32; t * pk];
+        let mut cov = vec![0.0f64; pk * pk];
+        for ((ct, &w), st) in c.chunks_exact(CH).zip(v).zip(s.chunks_exact_mut(pk)) {
             center(&self.pt, ct, &mu, &mut self.d, st);
             for (i, &si) in st.iter().enumerate() {
                 let a = si as f64 * w as f64;
-                for (cv, &sj) in cov[i * PK..(i + 1) * PK].iter_mut().zip(st.iter()) {
+                for (cv, &sj) in cov[i * pk..(i + 1) * pk].iter_mut().zip(st.iter()) {
                     *cv += a * sj as f64;
                 }
             }
         }
-        let tr = (0..PK).map(|i| cov[i * PK + i]).sum::<f64>() / n / PK as f64;
+        let tr = (0..pk).map(|i| cov[i * pk + i]).sum::<f64>() / n / pk as f64;
         for (i, cv) in cov.iter_mut().enumerate() {
-            *cv = (1.0 - self.shrink) * (*cv / n) + if i % (PK + 1) == 0 { self.shrink * tr } else { 0.0 };
+            *cv = (1.0 - self.shrink) * (*cv / n) + if i % (pk + 1) == 0 { self.shrink * tr } else { 0.0 };
         }
-        let wm = inv_sqrt_sym(&cov, PK);
+        let wm = inv_sqrt_sym(&cov, pk);
         let nc = self.p.len();
-        let (mut num, mut den) = (vec![0.0f64; nc * PK], vec![0.0f64; nc]);
-        for (st, &w) in s.chunks_exact(PK).zip(v) {
+        let (mut num, mut den) = (vec![0.0f64; nc * pk], vec![0.0f64; nc]);
+        for (st, &w) in s.chunks_exact(pk).zip(v) {
             mv(&wm, &[st], None, &mut self.x);
             post(&self.cb, self.s2, &self.x, &mut self.p);
-            for ((pk, dk), nk) in self.p.iter().zip(den.iter_mut()).zip(num.chunks_exact_mut(PK)) {
+            for ((pk, dk), nk) in self.p.iter().zip(den.iter_mut()).zip(num.chunks_exact_mut(pk)) {
                 let g = *pk as f64 * w as f64;
                 *dk += g;
                 for (nm, &x) in nk.iter_mut().zip(&self.x) {
@@ -332,7 +335,7 @@ impl Play {
                 }
             }
         }
-        let delta = (0..nc * PK).map(|i| ((num[i] + self.tau * self.cb[i] as f64) / (den[i / PK] + self.tau) - self.cb[i] as f64) as f32).collect();
+        let delta = (0..nc * pk).map(|i| ((num[i] + self.tau * self.cb[i] as f64) / (den[i / pk] + self.tau) - self.cb[i] as f64) as f32).collect();
         Stat { mu, wm, delta }
     }
 
@@ -341,7 +344,7 @@ impl Play {
         center(&self.pt, c, &st.mu, &mut self.d, &mut self.s);
         mv(&st.wm, &[&self.s], None, &mut self.x);
         post(&self.cb, self.s2, &self.x, &mut self.p);
-        for (pk, dk) in self.p.iter().zip(st.delta.chunks_exact(PK)) {
+        for (pk, dk) in self.p.iter().zip(st.delta.chunks_exact(self.pk)) {
             for (x, &d) in self.x.iter_mut().zip(dk) {
                 *x -= pk * d;
             }
@@ -369,7 +372,7 @@ impl P30Model {
         let (ts, man) = Tensors::load(dir).context("p30 の重み")?;
         let cfg = &man["cfg"];
         ensure!(cfg["kind"].as_str() == Some("p30"), "{}: cfg.kind が p30 でない", dir.display());
-        ensure!(cfg["lags"] == serde_json::json!([0]) && cfg["pca_k"].as_u64() == Some(PK as u64), "遅れ [0]・PCA {PK} の型だけ");
+        ensure!(cfg["lags"] == serde_json::json!([0]) && cfg["pca_k"].as_u64().is_some_and(|k| k > 0), "遅れ [0]・PCA の次元つきの型だけ");
         let num = |k: &str| cfg[k].as_f64().with_context(|| format!("cfg {k}"));
         Self::from_tensors(&ts, "", num("ln_eps")?, num("cb_s2")? as f32, num("tau")?, num("shrink")?)
     }
@@ -467,7 +470,7 @@ mod tests {
     /// 逆平方根の定義: W·A·W = I・W は対称(固有値の幅 1e4 の乱数の正定値の行列)。
     #[test]
     fn inv_sqrt_identity() {
-        let n = PK;
+        let n = 32;
         let mut st = 0x2545f4914f6cdd1du64;
         let mut r = || {
             st ^= st << 13;

@@ -56,6 +56,9 @@ mod imp {
     pub(crate) const TOTAL: usize = 21;
     pub(crate) const GATE: usize = 22;
     pub(crate) const FRONT: usize = 23;
+    pub(crate) const V5_FEAT: usize = 24;
+    pub(crate) const V5_CMNDF: usize = 25;
+    pub(crate) const V5_NET: usize = 26;
     /// 組ごとの席(組 i は MEMBER + i·PER_MEMBER から)。
     pub(crate) const MEMBER: usize = 32;
     pub(crate) const PER_MEMBER: usize = 8;

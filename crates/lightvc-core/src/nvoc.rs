@@ -32,6 +32,21 @@ impl Tensors {
         Ok((Self { t }, man))
     }
 
+    /// 名前が prefix で始まるテンソルだけを読む(他の書き出しに同梱した小さい網・p_f0v5)。
+    pub(crate) fn load_prefix(dir: &Path, prefix: &str) -> Result<Self> {
+        let man: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json"))?)?;
+        let raw = std::fs::read(dir.join("weights.bin"))?;
+        let mut t = HashMap::new();
+        for (k, v) in man["tensors"].as_object().context("manifest.tensors")?.iter().filter(|(k, _)| k.starts_with(prefix)) {
+            let off = v[0].as_u64().context("offset")? as usize;
+            let shape: Vec<usize> = v[1].as_array().context("shape")?.iter().map(|s| s.as_u64().unwrap_or(0) as usize).collect();
+            let n: usize = shape.iter().product();
+            let b = raw.get(off * 4..(off + n) * 4).with_context(|| format!("{k} が weights.bin の外"))?;
+            t.insert(k.clone(), (b.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(), shape));
+        }
+        Ok(Self { t })
+    }
+
     pub(crate) fn get(&self, k: &str) -> Result<(Vec<f32>, Vec<usize>)> {
         self.t.get(k).cloned().with_context(|| format!("missing tensor {k}"))
     }

@@ -371,7 +371,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
     fn anchor_selftest() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p126_k3g16kv_export");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p144_k3g16kv_f0_export");
         if !dir.join("manifest.json").exists() {
             eprintln!("skip: {} が無い(training/export_snv_k3g.py)", dir.display());
             return;
@@ -393,11 +393,20 @@ mod tests {
         assert!(d1 < 1e-4 && an.fit(&c, &c) == 1.0 && (back - 1.2).abs() <= 0.02);
     }
 
-    /// 製品の K3G-v4(段 P126)の段ごとの一致(組ごとの操作者の統計・目標の構造・符号の文脈・演奏・回路の出力、錨の平均と α、平均と錨の差し替えの後の出力・1 / 2 / 4 スレッド)。
+    /// 製品(段 P144 の C5F-K64・前段 v5 の読みで学んだ符号の次元 64 の snv_p144{a,b,e}_c・追跡器を同梱した書き出し)の段ごとの一致(組ごとの操作者の統計・目標の構造・符号の文脈・演奏・回路の出力、錨の平均と α、平均と錨の差し替えの後の出力・1 / 2 / 4 スレッド)。
     #[test]
     #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
-    fn parity_with_python_model_p126() {
-        parity_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p126_k3g16kv_export"));
+    fn parity_with_python_model() {
+        parity_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p144_k3g16kv_f0_export"));
+    }
+
+    /// 候補の書き出し(LVC_K3G_CAND)の段ごとの一致: LVC_K3G_CAND=results/<書き出し> cargo test --release -p lightvc-core --features model-tests parity_with_python_model_cand -- --ignored
+    #[test]
+    #[ignore]
+    fn parity_with_python_model_cand() {
+        if let Some(d) = std::env::var_os("LVC_K3G_CAND") {
+            parity_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(d));
+        }
     }
 
     fn parity_dir(dir: &Path) {

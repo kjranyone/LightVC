@@ -1,3 +1,31 @@
+# 引き継ぎ(2026-12-05 — 段 P144 C5F-K64 の製品採用・アプリ担当と Windows 向け)
+
+- **オーナー(2026-12-05)**: 盲検の聴き比べ `results/snv_p144/ear` で「k64のほうが良さそう」、レイテンシが同じと答えた上で「差し替える」。記録は `results/snv_p144/verdict.yaml`。
+- **変わった書き出しは K3G の 1 つだけ**: `results/snv_p144_k3g16kv_f0_export`(`models/k3g/`・`weights.bin` `145,815,928 B`・sha256 `49098c22a101329484e754048163239269c7d761f1d52ccf551fa3052a75fc5c`・`manifest.json` `39,535 B`・sha256 `4f154f6db9278d75c5e026ad30b9931e02bda975d2865d1d3987f5acb9aae4b1`)。前段の追跡器は同梱で、`SnvStream::load` の呼び出しは同じ。遅延は 720 標本のまま。
+- **Rust の推論コードの変更**: `crates/lightvc-core/src/p30_model.rs` の符号の次元を書き出しから読む形に替えた(次元 32 の書き出しでは出力が 1 bit 同じ)。Windows でもモデルの試験を回す。
+- **アプリ担当が直す所**(作業ツリーから起動したときの既定名・配布物の `models/k3g` は package で新しくなる): `crates/lightvc-app/src/state.rs:76` と `crates/lightvc-clap/src/lib.rs:153` の `snv_p126_k3g16kv_export` → `snv_p144_k3g16kv_f0_export`。GUI のクレジット(`ui.rs` の `render_credits`)は `NOTICE` の `models/k3g` の段落(回路 `snv_p144{a,b,e}_c`・追跡器 `snv_p133_t5`)に合わせる。
+- **Windows で取る物**: `scp -r ch160:/home/kojirotanaka/kjranyone/LightVC/results/snv_p144_k3g16kv_f0_export results/`
+
+---
+
+# 引き継ぎ(2026-12-03 — 段 P138 C5F の製品採用・Windows 実機とアプリ担当向け)
+
+## 2026-12-03 の差し替え(先に読む)
+
+- **オーナーの耳の関門(2026-12-03)**: 聴き比べ `results/snv_p138/ear`(製品 対 C5F・14 項目)に対し **「聞いた。かなり良くなったね」**、高さの追跡の物差しの外れを示した上で **「採用する」**。記録は `results/snv_p138/verdict.yaml`。
+- **変わった書き出しは K3G の 1 つだけ**(門と描画器は段 P126 のまま):
+  - 変換網 + 追跡器: `results/snv_p138_k3g16kv_f0_export`(`models/k3g/`・`weights.bin` `145,643,896 B`・sha256 `1628a8b5bca63c29542ed9eebc14b6757bedf9ec7e8d175fa8ca52cc013f644d`・`manifest.json` `39,546 B`・sha256 `45dfe1b7f75e3add327b3e41bcdff4d6bc150e5768d22d8dc32a68b69f37d996`)。`manifest.json` の `cfg.f0 = "v5_veto"` と同梱の `f0v5.*` を見て、`SnvStream::load(front_gate, k3g, voc)` が前段 v5_veto を自動で組む(呼び出し側の変更は不要・アルゴリズム遅延は 720 標本のまま)。
+- **Linux 側で直した所**: `crates/lightvc-xtask/src/main.rs`(配布物の `models/k3g` の写す元)・`crates/lightvc-core`(製品の試験を新しい書き出しへ・`examples/snv_trace.rs` の既定・追跡器 `p_f0v5.rs`)・`NOTICE`・`AGENTS.md`・`current/README.md`・`current/windows_handoff.md`。
+- **アプリ担当が直す所**(作業ツリーの `results/` から起動したときの既定名・配布物の `models/k3g` は package で新しくなる):
+  - `crates/lightvc-app/src/state.rs:76` — `("k3g", "snv_p126_k3g16kv_export")` → `"snv_p138_k3g16kv_f0_export"`
+  - `crates/lightvc-clap/src/lib.rs:153` — `"k3g" => "snv_p126_k3g16kv_export"` → `"snv_p138_k3g16kv_f0_export"`
+  - `crates/lightvc-app/src/ui.rs` の `render_credits`(1229 行付近の「変換モデル K3G-v4 (models/k3g)」)— `NOTICE` の `models/k3g` の段落(回路 `snv_p133{a,b,e}_c` と追跡器 `snv_p133_t5` の学習データ)と同じ内容に。`ui.rs:423`・`cli.rs:3, 21, 64` の説明文の `K3G-v4`・`P126` も。
+- **Windows で取る物**: `scp -r ch160:/home/kojirotanaka/kjranyone/LightVC/results/snv_p138_k3g16kv_f0_export results/`(モデルの試験も回すなら `results/pfront_export_p138_v5f` と `results/snv_p138_f0v5_export` も)。
+- **実時間の手当て(2026-12-04)**: 倍読みの拒否が使う v4 の読みを写し側の高さだけに絞り、そのスレッドの仕事をブロックあたり約 0.2 ms 減らした(出力は 1 bit 同じ)。
+- **Windows で確かめる事**: 関門 S(`cargo test --release -p lightvc-core gate_s_k3g16 -- --ignored --nocapture --test-threads=1`・既定で新しい書き出しを測る)。門の段のスレッドが 2 本増えたので、P コアの少ない機械での p99 を必ず見る。
+
+---
+
 # 引き継ぎ(2026-11-28T10:26Z — Windows 実機向け)
 
 最初に `AGENTS.md`・`current/README.md`・`current/windows_handoff.md`・`current/windows_app_integration.md`・`current/paper_snv.md`(rev247)を読むこと。

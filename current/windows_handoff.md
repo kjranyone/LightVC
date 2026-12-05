@@ -1,12 +1,12 @@
-# Windows 実機への引き継ぎ(段 P126 K3G-v4 の製品経路・2026-11-28 更新)
+# Windows 実機への引き継ぎ(段 P144 C5F-K64 の製品経路・2026-12-05 更新)
 
 status: 現役引き継ぎ資料(旧 `windows_app_integration.md` の確定事項を統合・全文履歴は git `b749b59`)。
 
 ## 1. 製品の経路
 
-前段(`v4_dual` + 門と瞬時マスク網 `inst_mask = true`)→ K3G-v4(符号と回路の 3 組の平均・錨)→ 出力部 `snv_p123_s`(`delay = 480`・因果 3 点包絡平滑 `env_smooth = 0.25`) → 出力の番(`out_guard.rs`)。`lightvc_core::snv_stream::SnvStream` が 48 kHz・240 サンプル(5 ms)単位で流し、アルゴリズム遅延は `HOP + DELAY = 720` サンプル(`15.0 ms`)。
+前段(門と瞬時マスク網 `inst_mask = true`・高さと有声は学習した追跡器 `t5` + 製品の v4 の読みでの倍読みの拒否 = `v5_veto`・追跡器の重みは K3G の書き出しに同梱)→ K3G(符号の次元 64 の符号と回路 `snv_p144{a,b,e}_c` の 3 組の平均・錨)→ 出力部 `snv_p123_s`(`delay = 480`・因果 3 点包絡平滑 `env_smooth = 0.25`) → 出力の番(`out_guard.rs`)。`lightvc_core::snv_stream::SnvStream` が 48 kHz・240 サンプル(5 ms)単位で流し、アルゴリズム遅延は `HOP + DELAY = 720` サンプル(`15.0 ms`)。
 
-- **実時間並列**: **4 スレッド**が既定(`enable_parallel(4)`・Linux 機での関門 S 6 回反復最悪は音楽つき `p99 = 4.89 ms < 5.0 ms`・音楽なし `4.67 ms`)。
+- **実時間並列**: **4 スレッド**が既定(`enable_parallel(4)`・Linux 機での関門 S 6 回反復最悪は音楽つき `p99 = 4.41 ms < 5.0 ms`・音楽なし `4.38 ms`・2026-12-05)。門の段で門の網・重みの網・追跡器・v4 の読みを別のスレッドに並べるので、門の段のスレッドは段 P126 より 2 本多い(P コアが 4 つの機械では取り合いになり得る = Windows 実機で関門 S を必ず測る)。
 - **f16 重みと注意 KV**: `manifest.json` の `cfg.half` と `cfg.kv16` によりフレーム重み・注意 KV ともに f16。
 - **GUI・音声 I/O・プラグイン**:
   - アプリ GUI は `gpui 0.2.2`(要求駆動描画・静止時 CPU ほぼ 0・メモリ約 60 MB、`DESIGN.md` 準拠)。プラグイン画面のみ `nice-plug-egui`。
@@ -20,7 +20,7 @@ status: 現役引き継ぎ資料(旧 `windows_app_integration.md` の確定事�
 | 部品 | 作業ツリーの場所 | 配布物の中 | weights.bin | sha256 の先頭 |
 |---|---|---|---|---|
 | 前段 | `results/snv_p126_gate_export/` | `models/front_gate/` | 20,888,584 B | 4efdc07af3a2391a |
-| K3G | `results/snv_p126_k3g16kv_export/` | `models/k3g/` | 135,379,140 B | 5afd51c2fdc5a487 |
+| K3G + 追跡器 | `results/snv_p144_k3g16kv_f0_export/` | `models/k3g/` | 145,815,928 B | 49098c22a1013294 |
 | 出力部 | `results/snv_p123_s/export_20k/` | `models/rvoc3hi/` | 13,020,228 B | 7984a4226b8af238 |
 
 GUI と CLI の既定はリポジトリの根からの `results/...`(プラグイン `resolve_export` は実行形式周辺の `models/*` → `%APPDATA%\LightVC\models` → `results/...` の順に探索)。

@@ -18,8 +18,8 @@ use crate::fft::fft;
 const SR: f64 = 48000.0;
 const W_YIN_V3: usize = 1200;
 const TMIN: usize = 20;
-const TMAX: usize = 960;
-const NFFT_X: usize = 4096;
+pub(crate) const TMAX: usize = 960;
+pub(crate) const NFFT_X: usize = 4096;
 const NFFT_S: usize = 4096;
 const NB_S: usize = NFFT_S / 2 + 1;
 const NFFT_P: usize = 2048;
@@ -38,7 +38,7 @@ const LB_HZ: f64 = 1000.0;
 const LB_MIN: f64 = 0.7;
 const E_FLOOR: f64 = 1e-7;
 const RING: usize = 4096;
-const W_YIN_V4: usize = 600;
+pub(crate) const W_YIN_V4: usize = 600;
 const PRE_V4: usize = 64;
 const DEC_V4: usize = 8;
 const TS_HI_V4: usize = 120;
@@ -236,6 +236,10 @@ impl PFront {
         Self::load_mode(dir, false)
     }
 
+    pub fn is_v4(&self) -> bool {
+        self.v4.is_some()
+    }
+
     fn load_mode(dir: &Path, allow_v4: bool) -> Result<Self> {
         let (ts, man) = Tensors::load(dir)?;
         let c = &man["const"];
@@ -317,7 +321,7 @@ impl PFront {
         (0..l_seg).map(|i| self.re[i] / NFFT_X as f64).collect()
     }
 
-    fn cmndf_slice(s: &[f64], w_yin: usize, clean_dc: bool, re: &mut [f64], im: &mut [f64], re2: &mut [f64], im2: &mut [f64]) -> (Vec<f64>, f64) {
+    pub(crate) fn cmndf_slice(s: &[f64], w_yin: usize, clean_dc: bool, re: &mut [f64], im: &mut [f64], re2: &mut [f64], im2: &mut [f64]) -> (Vec<f64>, f64) {
         let l_seg = w_yin + TMAX;
         for i in 0..NFFT_X {
             re[i] = if i < l_seg { s[i] } else { 0.0 };
@@ -553,7 +557,8 @@ impl PFront {
         r
     }
 
-    fn v4_step(&mut self, raw_dn: &[f64], raw_ms: f64, lb_u: f64) -> (f32, f32, f32) {
+    /// voc_only = 写し側の高さ f_voc だけを読む(倍読みの拒否が使う物・8 次の白色化と網側の追跡を飛ばす・f_voc は同じ値)。
+    fn v4_step(&mut self, raw_dn: &[f64], raw_ms: f64, lb_u: f64, voc_only: bool) -> (f32, f32, f32) {
         let l_seg = self.l_seg;
         let ms_fb = self.raw[RING - W_YIN_V4..RING].iter().map(|&v| v * v).sum::<f64>() / W_YIN_V4 as f64;
         {
@@ -576,7 +581,7 @@ impl PFront {
                     t8[i][j] = r[i.abs_diff(j)];
                 }
             }
-            let a8 = solve_linear(t8, b8);
+            let a8 = if voc_only { [0.0; 8] } else { solve_linear(t8, b8) };
             let mut t4 = [[0.0; 4]; 4];
             let mut b4 = [0.0; 4];
             for i in 0..4 {
@@ -589,8 +594,10 @@ impl PFront {
             for m in 0..l_seg {
                 let mut s8 = self.lp[PRE_V4 + m];
                 let mut s4 = s8;
-                for (k, &ak) in a8.iter().enumerate() {
-                    s8 += ak * self.lp[PRE_V4 + m - DEC_V4 * (k + 1)];
+                if !voc_only {
+                    for (k, &ak) in a8.iter().enumerate() {
+                        s8 += ak * self.lp[PRE_V4 + m - DEC_V4 * (k + 1)];
+                    }
                 }
                 for (k, &ak) in a4.iter().enumerate() {
                     s4 += ak * self.lp[PRE_V4 + m - DEC_V4 * (k + 1)];
@@ -601,7 +608,7 @@ impl PFront {
         }
         let (dn8, dn4) = {
             let v4 = self.v4.as_ref().unwrap();
-            let (dn8, _) = Self::cmndf_slice(&v4.w8, W_YIN_V4, true, &mut self.re, &mut self.im, &mut self.re2, &mut self.im2);
+            let dn8 = if voc_only { Vec::new() } else { Self::cmndf_slice(&v4.w8, W_YIN_V4, true, &mut self.re, &mut self.im, &mut self.re2, &mut self.im2).0 };
             let (dn4, _) = Self::cmndf_slice(&v4.w4, W_YIN_V4, true, &mut self.re, &mut self.im, &mut self.re2, &mut self.im2);
             (dn8, dn4)
         };
@@ -612,6 +619,24 @@ impl PFront {
             mu[tau] = raw_dn[tau].max(m2).max(m3);
         }
         let raw_lo_min = raw_dn[TS_HI_V4..400].iter().copied().fold(f64::INFINITY, f64::min);
+        if voc_only {
+            let any_v = mu.iter().any(|&v| v < 0.18);
+            let mut dn_v = vec![1.0; TMAX + 1];
+            if any_v || !(lb_u < 0.30 && raw_lo_min > 0.35) {
+                for tau in 0..TS_HI_V4 {
+                    let hb = if tau < TS_ULTRA_V4 { 1.0 } else { raw_dn[tau].max(dn4[tau]) };
+                    dn_v[tau] = if mu[tau] < 0.18 { mu[tau] } else if any_v { 1.0 } else { hb };
+                }
+                for tau in TS_HI_V4..TMAX_VOC_V4 {
+                    dn_v[tau] = 0.88 * raw_dn[tau] + 0.12 * dn4[tau];
+                }
+            }
+            let (fv_c, cv_c) = Self::candidates_with(&dn_v, 0.70, 0.05);
+            let ms_voc = raw_ms.max(0.25 * ms_fb);
+            let v4 = self.v4.as_mut().unwrap();
+            let (f_voc, _) = v4.dp_voc.step(&fv_c, &cv_c, ms_voc, lb_u, 1e-9, 0.65, 0.50, 0.45, 0.38, 0.25);
+            return (0.0, f_voc, 0.0);
+        }
         let any_n = mu.iter().any(|&v| v < 0.15);
         let mut dn_n = vec![1.0; TMAX + 1];
         if any_n || !(lb_u < 0.32 && raw_lo_min > 0.35) {
@@ -698,9 +723,9 @@ impl PFront {
         self.process_block_masked(x, None)
     }
 
-    pub fn process_block_masked(&mut self, x: &[f32], m: Option<&[f64]>) -> PFrame {
+    /// 1 ブロックを環に詰める(process_block_masked の最初の段・前段 v5 の経路は push → [track_voc] → finish を自分で呼ぶ)。
+    pub(crate) fn push(&mut self, x: &[f32]) {
         assert_eq!(x.len(), HOP, "ブロックは HOP サンプル");
-        assert!(m.is_none_or(|m| m.len() == NB_P), "重みは NB_P 本");
         prof!(F_BUF, {
             self.raw.drain(..HOP);
             self.raw.extend(x.iter().map(|&v| v as f64));
@@ -710,6 +735,27 @@ impl PFront {
                 self.lp.push(y);
             }
         });
+    }
+
+    /// v4_dual の重みなしの写し側の高さ f_voc(snv_f0v4.f0_dual_v4 の 2 つ目・push の後・門に依らない・倍読みの拒否が使う)。
+    pub(crate) fn track_voc(&mut self) -> f32 {
+        assert!(self.v4.is_some(), "v4_dual の前段だけ");
+        let (dn, ms) = prof!(F_CMNDF, self.cmndf(None, true));
+        let lb = prof!(F_LOWBAND, self.lowband(None));
+        prof!(F_DP, self.v4_step(&dn, ms, lb, true)).1
+    }
+
+    /// 前段 v5(training/snv_f0v5.py・SNV_GATE_IF0=none): 高さと有声は追跡器の読み f0(veto = 製品 v4 の f_voc の倍のフレームだけ f_voc に替える)・b = 1 − 有声の確率。
+    /// 門が開いても高さを myin に替えず、重み m は包絡と周期性にだけ掛ける。
+    pub fn process_block_v5(&mut self, x: &[f32], m: Option<&[f64]>, f0: f32, b: f32, veto: bool) -> PFrame {
+        self.push(x);
+        let f = if veto { crate::p_f0v5::veto(f0, self.track_voc()) } else { f0 };
+        self.finish(f, f, b, m)
+    }
+
+    pub fn process_block_masked(&mut self, x: &[f32], m: Option<&[f64]>) -> PFrame {
+        assert!(m.is_none_or(|m| m.len() == NB_P), "重みは NB_P 本");
+        self.push(x);
         let mf = m.filter(|m| m.iter().any(|&v| v < 1.0));
         let clean_main = self.v4.is_some() && m.is_none();
         let (dn, ms) = prof!(F_CMNDF, self.cmndf(mf, clean_main));
@@ -724,11 +770,17 @@ impl PFront {
             } else {
                 (dn, ms, lb)
             };
-            let (fn_u, fv_u, bn_u) = prof!(F_DP, self.v4_step(&raw_dn, raw_ms, lb_u));
+            let (fn_u, fv_u, bn_u) = prof!(F_DP, self.v4_step(&raw_dn, raw_ms, lb_u, false));
             if m.is_some() { (fm, fm, bm) } else { (fn_u, fv_u, bn_u) }
         } else {
             (fm, fm, bm)
         };
+        self.finish(f0, f0_voc, ap, m)
+    }
+
+    /// 高さの読みから包絡と周期性(重み m があれば帯の利得と重みつきのパワー)を作ってフレームを閉じる。
+    pub(crate) fn finish(&mut self, f0: f32, f0_voc: f32, ap: f32, m: Option<&[f64]>) -> PFrame {
+        assert!(m.is_none_or(|m| m.len() == NB_P), "重みは NB_P 本");
         let f_ep = if f0_voc <= 0.0 && f0 > 0.0 { f0 } else { f0_voc };
         let pw = prof!(F_POWER, self.power_p());
         let (env, per) = match m {

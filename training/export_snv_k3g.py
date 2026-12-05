@@ -9,6 +9,13 @@ fixture_stream/(端から端・音楽なし)と fixture_stream_music/(端から�
     cd training && SNV_ENVC=1 nice -n 19 uv run --no-sync python export_snv_k3g.py [--out ../results/snv_k3g_export]
 SNV_WF16=1(段 P94)= 回路と CPC のフレームごとに読む重みを f16 に丸めた系で書き出す(cfg.half = true・Rust は f16 で持つ)。SNV_KV16=1 = 注意の鍵と値も(cfg.kv16)。
     cd training && SNV_ENVC=1 SNV_WF16=1 nice -n 19 uv run --no-sync python export_snv_k3g.py --out ../results/snv_k3g16_export
+SNV_F0V5=<追跡器の ckpt>(+ SNV_F0V5_VETO=1・SNV_GATE_IF0=none)= 前段 v5 の読みで学んだ組(段 P133 / P138)。cfg.f0 = "v5" / "v5_veto"(Rust は SnvStream::enable_f0v5 を選んでいないと登録を断る)・
+目標の参照も同じ前段の読み(cfg.target_v4 = true)・追跡器の網は torch のスレッド数で丸めが変わるので 1 スレッドで回す(保存の特徴 snv_p125_feat.py と 1 bit 同じ読み)・端から端の fixture の shapes.json に追跡器の書き出しの場所 f0v5(--f0v5-export)と f0_veto を残す。
+    cd training && SNV_ESM=1 SNV_ENVC=1 SNV_WF16=1 SNV_KV16=1 SNV_FEAT=data/snv_p_feat_v5t5f SNV_WIN_CAP_MS=7.5 SNV_W_YIN=600 SNV_TAU_UV=500 SNV_F0V4=1 SNV_F0V5=results/snv_p133_t5/last.pt SNV_F0V5_VETO=1 SNV_GATE_IF0=none \
+       SNV_RCK=results/snv_p123_s/snap/ema_20k.pt uv run --no-sync python export_snv_k3g.py --members snv_p133a_c,snv_p133b_c,snv_p133e_c --gate snv_p126_gate_i80 --front ../results/snv_p126_gate_export \
+       --voc-export results/snv_p123_s/export_20k --f0v5-export results/snv_p138_f0v5_export --out ../results/snv_p138_k3g16kv_export
+--f0v5-embed = 追跡器の書き出し(--f0v5-export)のテンソルを f0v5.<名前> でこの weights.bin に同梱し、その cfg と const を cfg.f0v5_net = { prefix, cfg, const } に入れる(Rust の SnvStream::load が cfg.f0 どおりに前段 v5 を自動で選ぶ =
+配る書き出しは 3 つのまま)。端から端の fixture の shapes.json には f0v5 を残さない(試験は同梱の追跡器で組む)。同じ行に --f0v5-embed --out ../results/snv_p138_k3g16kv_f0_export。
 """
 from __future__ import annotations
 
@@ -117,6 +124,8 @@ def main() -> int:
     ap.add_argument("--front", default="")
     ap.add_argument("--voc-export", default="results/rvoc3hi/export_330k")
     ap.add_argument("--fb", default="anch")
+    ap.add_argument("--f0v5-export", default="results/snv_p138_f0v5_export")
+    ap.add_argument("--f0v5-embed", action="store_true")
     ap.add_argument("--out", default=str(ROOT / "results/snv_k3g_export"))
     a = ap.parse_args()
     out = Path(a.out)
@@ -124,9 +133,16 @@ def main() -> int:
     front = Path(a.front) if a.front else ROOT / "results" / f"{a.gate}_export"
     gman = json.loads((front / "manifest.json").read_text())
     assert gman["cfg"]["kind"] == "gate" and gman["cfg"]["gate"] == f"results/{a.gate}/last.pt", "門の書き出し(前段)が --gate と違う"
+    f0v5 = os.environ.get("SNV_F0V5")
+    f0 = ("v5_veto" if os.environ.get("SNV_F0V5_VETO") else "v5") if f0v5 else None
+    if f0v5:
+        m5 = json.loads((ROOT / a.f0v5_export / "manifest.json").read_text())["cfg"]
+        assert os.environ.get("SNV_F0V4") == "1" and os.environ.get("SNV_GATE_IF0") == "none" and os.environ.get("SNV_F0V5_DEV", "cpu") == "cpu", "前段 v5 は SNV_F0V4=1・SNV_GATE_IF0=none・CPU で書き出す"
+        assert m5["ckpt"] == f0v5 and float(os.environ.get("SNV_F0V5_THR", "0.8")) == m5["thr"], "追跡器の書き出し(--f0v5-export)が SNV_F0V5 と違う"
+    assert f0v5 or not a.f0v5_embed, "--f0v5-embed は SNV_F0V5 の系だけ"
     fx = out / "fixture"
     fx.mkdir(parents=True, exist_ok=True)
-    torch.set_num_threads(4)
+    torch.set_num_threads(1 if f0v5 else 4)
     names = a.members.split(",")
     gen = EV.load_gen()
     sys = EV.System("ens:" + "|".join(f"{n}+mask:{a.gate}+fb:{a.fb}" for n in names), gen)
@@ -145,11 +161,19 @@ def main() -> int:
     W = int(WIN_MS * 1e-3 * P.SR)
     has_c0bg = len(fb_parts) == 2 and fb_parts[0].startswith("c0bg") and fb_parts[1] == "anch"
     assert fb_parts == ["anch"] or has_c0bg, f"未対応の fb: {a.fb}"
-    cfg = {"kind": "k3g", "half": bool(os.environ.get("SNV_WF16")), "kv16": bool(os.environ.get("SNV_KV16")), "target_v4": EV.FEAT.name.endswith("_v4"), "members": mem, "gate": f"results/{a.gate}/last.pt",
+    cfg = {"kind": "k3g", "half": bool(os.environ.get("SNV_WF16")), "kv16": bool(os.environ.get("SNV_KV16")), "target_v4": EV.FEAT.name.endswith("_v4") or bool(f0v5), "members": mem, "gate": f"results/{a.gate}/last.pt",
            "fb": "c0bg+anch" if has_c0bg else "anch", "D_Y": T.D_Y, "D_A": T.D_A, "ch": 256, "zdim": 256, "heads": 4, "dk": 64, "dv": 16, "dils": [1, 2, 4, 8, 16, 32] * 2,
            "attn_after": 3, "K_SEMI": K_SEMI, "cpc_dils": [1, 2, 4, 8, 16, 32], "tau": float(CM.TAU), "ln_eps": 1e-5,
            "fixed_env": {"win_ms": WIN_MS, "win": W, "nfft": T.PA.NFFT, "hop": P.H, "floor": 1e-5, "window": "hann_sym"},
            "anchor": {"alphas": [float(v) for v in AN.ALPHAS], "fit_hz": AN.FIT_HZ, "mel_hz": [float(v) for v in AN.mel_hz()], "c0_sil": float(T.PA.C0_SIL)}}
+    if f0v5:
+        cfg |= {"f0": f0, "f0v5": f0v5, "gate_if0": "none"}
+    if a.f0v5_embed:
+        man5 = json.loads((ROOT / a.f0v5_export / "manifest.json").read_text())
+        w5 = np.fromfile(ROOT / a.f0v5_export / "weights.bin", "<f4")
+        assert man5["cfg"]["kind"] == "f0v5" and not any(k.startswith("f0v5.") for k in ten)
+        ten |= {f"f0v5.{k}": torch.from_numpy(w5[o:o + int(np.prod(sh))].reshape(sh).copy()) for k, (o, sh) in man5["tensors"].items()}
+        cfg["f0v5_net"] = {"prefix": "f0v5", "export": a.f0v5_export, "cfg": man5["cfg"], "const": man5["const"]}
     if has_c0bg:
         if fb_parts[0].startswith("c0bgr"):
             pts = fb_parts[0][5:].split("_")
@@ -239,6 +263,8 @@ def main() -> int:
     waves = {"op": op_x, "alt": alt_x, "refs": [rx for rx, _ in rf]}
     shapes = {"k": K_SEMI, "refs": len(rf), "members": names, "gate": f"results/{a.gate}/last.pt", "front": str(front.resolve().relative_to(ROOT.resolve())), "model": str(out.resolve().relative_to(ROOT.resolve())),
               "voc": a.voc_export, "alpha": m0["alpha"], "op_gate_open": float(m0["uo"][0]["gate_open"])}
+    if f0v5 and not a.f0v5_embed:
+        shapes |= {"f0v5": a.f0v5_export, "f0_veto": f0 == "v5_veto"}
     sc = stream_fixture(out / "fixture_stream", sys, gen, clean, stat, S, waves, shapes)
     sm = stream_fixture(out / "fixture_stream_music", sys, gen, mixed, stat, S, waves, shapes | {"music": Path(music).name, "mus_s": list(XG.MUS), "snr_db": XG.SNR})
     assert sc["gate_open"] == 0.0 and not sc["transitions"], "音楽なしの源で門が開いた"
