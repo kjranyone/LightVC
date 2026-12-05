@@ -216,16 +216,22 @@ pub fn build_stream(cfg: &SnvSettings, target: &[PathBuf]) -> anyhow::Result<Snv
 }
 
 /// 話し手の音声(48 kHz)を直に渡して組む。ファイル変換は変換元そのものを渡す(話者登録は使わない)。
-pub fn build_stream_with(cfg: &SnvSettings, operator: &[Vec<f32>], target: &[PathBuf]) -> anyhow::Result<SnvStream> {
-    anyhow::ensure!(!target.is_empty(), "目標の声がありません(Voices で選ぶ)");
+/// 設定の前段・模型・描画器を読み、並列と半音を設定した SnvStream(登録の前)。
+pub fn open_stream(cfg: &SnvSettings) -> anyhow::Result<SnvStream> {
     let mut s = SnvStream::load(Path::new(&cfg.front), Path::new(&cfg.model), Path::new(&cfg.voc))?;
     if cfg.threads > 1 {
         s.enable_parallel(cfg.threads);
     }
     s.set_semitones(cfg.semitones);
-    s.enroll_operator(&operator.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+    Ok(s)
+}
+
+pub fn build_stream_with(cfg: &SnvSettings, operator: &[Vec<f32>], target: &[PathBuf]) -> anyhow::Result<SnvStream> {
+    anyhow::ensure!(!target.is_empty(), "目標の声がありません(Voices で選ぶ)");
+    let mut s = open_stream(cfg)?;
     let tg = target.iter().map(|p| load_48k(p)).collect::<anyhow::Result<Vec<_>>>()?;
-    s.enroll_target(&tg.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+    let (op, tg): (Vec<&[f32]>, Vec<&[f32]>) = (operator.iter().map(|x| x.as_slice()).collect(), tg.iter().map(|x| x.as_slice()).collect());
+    s.enroll(&op, &tg, None)?;
     {
         // 重みのページインと常駐スレッドの起動を済ませる(開始直後の無音の窓を防ぐ・状態は 5 ms の無音ぶんだけ先行する)。
         let warm = vec![0f32; SnvStream::BLOCK];

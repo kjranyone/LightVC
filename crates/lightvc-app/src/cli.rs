@@ -2,7 +2,7 @@
 //!
 //! 製品の経路は paper_snv の段 P126(門と重みつきの前段 v4_dual → K3G-v4 → 出力部 snv_p123_s・`lightvc_core::snv_stream::SnvStream`)だけ。
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -113,11 +113,10 @@ impl SnvModel {
             println!("{who}: {} 本・{sec:.1} 秒", v.len());
             Ok(v)
         };
-        let t0 = std::time::Instant::now();
         let op = rd(&operator, if self.operator.is_empty() { "話し手(変換元)" } else { "操作者の登録" })?;
-        s.enroll_operator(&op.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
         let tg = rd(&self.target, "目標の参照")?;
-        s.enroll_target(&tg.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let t0 = std::time::Instant::now();
+        s.enroll(&op.iter().map(|x| x.as_slice()).collect::<Vec<_>>(), &tg.iter().map(|x| x.as_slice()).collect::<Vec<_>>(), None)?;
         println!("登録 {:.1} s", t0.elapsed().as_secs_f64());
         Ok(s)
     }
@@ -242,18 +241,14 @@ pub fn run_snv(cmd: SnvCmd) -> Result<()> {
         );
         return Ok(());
     }
-    let mut y = vec![0f32; n * HOP];
+    // ファイル変換の流れ作業(process_block を順に回すのと 1 bit 同じ・経路の遅れを落として入力と時刻を揃える)。
     let t0 = std::time::Instant::now();
-    for i in 0..n {
-        vc.process_block(&x[i * HOP..(i + 1) * HOP], &mut y[i * HOP..(i + 1) * HOP]);
-    }
+    let mut y = vc.offline(&x, &std::sync::atomic::AtomicUsize::new(0), &std::sync::atomic::AtomicBool::new(false)).context("変換を中止しました")?;
     let el = t0.elapsed().as_secs_f64();
-    let pk = y.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-9);
-    if pk > 0.99 {
-        y.iter_mut().for_each(|v| *v *= 0.99 / pk);
-    }
+    crate::offline_tab::limit_peak(&mut y);
     save_wav_mono(&cmd.output, &y, 48_000)?;
-    println!("snv: {} s → {} | RTF {:.3}(壁時計)", n * HOP / 48_000, cmd.output.display(), el / (n as f64 * HOP as f64 / 48_000.0));
+    let secs = x.len() as f64 / 48_000.0;
+    println!("snv: {secs:.1} s → {} | 変換 {el:.1} s・RTF {:.3}(壁時計)", cmd.output.display(), el / secs);
     Ok(())
 }
 
@@ -385,24 +380,5 @@ pub fn save_wav_mono(path: &std::path::Path, samples: &[f32], sample_rate: u32) 
 
 /// 任意のレートの波形を 48 kHz へ(登録と GUI のオフライン変換の入力)。変換器の遅延の分は頭を詰める。
 pub fn resample_to_48k(input: &[f32], input_sr: u32) -> Result<Vec<f32>> {
-    const SR: usize = 48_000;
-    if input_sr as usize == SR {
-        return Ok(input.to_vec());
-    }
-    let mut conv = lightvc_audio::RateConv::new(input_sr as usize, SR, 1024)?;
-    let want = (input.len() as f64 * SR as f64 / input_sr as f64).round() as usize;
-    let delay = conv.output_delay();
-    let mut out = Vec::with_capacity(want + delay + 2048);
-    let mut pos = 0;
-    while out.len() < want + delay {
-        let k = conv.input_frames_next();
-        let mut chunk = vec![0.0f32; k];
-        let n = input.len().saturating_sub(pos).min(k);
-        chunk[..n].copy_from_slice(&input[pos..pos + n]);
-        out.extend_from_slice(conv.process(&chunk)?);
-        pos += k;
-    }
-    out.drain(..delay);
-    out.truncate(want);
-    Ok(out)
+    crate::audio_playback::resample(input, input_sr, 48_000)
 }

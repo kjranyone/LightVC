@@ -193,6 +193,60 @@ impl Wm {
     pub(crate) fn into_f32(self) -> Vec<f32> {
         if self.h.is_empty() { self.f } else { self.h.iter().map(|&v| f32_of(v)).collect() }
     }
+
+    /// mv を束の各フレームに: segs[j][..k] = フレーム j の入力(どのフレームも同じ長さの並び)→ out [F][rows]。
+    /// 行の塊(MVB_ROWS 行)ごとに束のフレームを回す(重みを DRAM から 1 度だけ読む・ファイル変換の流れ作業)。各 (行, フレーム) の積と和は mv と同じ核と同じ順(1 bit 同じ)。
+    pub(crate) fn mvb(&self, segs: &[[&[f32]; 4]], k: usize, b: Option<&[f32]>, out: &mut [f32]) {
+        let f = segs.len();
+        if f == 0 {
+            return;
+        }
+        let rows = out.len() / f;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let half = !self.h.is_empty();
+            let n: usize = segs[0][..k].iter().map(|s| s.len()).sum();
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && (!half || is_x86_feature_detected!("f16c")) && segs[0][..k].iter().all(|s| s.len() % 8 == 0) {
+                debug_assert_eq!(if half { self.h.len() } else { self.f.len() }, rows * n);
+                for r0 in (0..rows).step_by(MVB_ROWS) {
+                    let r1 = (r0 + MVB_ROWS).min(rows);
+                    for (j, sg) in segs.iter().enumerate() {
+                        let o = &mut out[j * rows..(j + 1) * rows];
+                        unsafe {
+                            if half { mv16_avx2(&self.h, &sg[..k], n, b, o, r0, r1) } else { mv_avx2(&self.f, &sg[..k], n, b, o, r0, r1) }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        for (j, sg) in segs.iter().enumerate() {
+            self.mv(&sg[..k], b, &mut out[j * rows..(j + 1) * rows]);
+        }
+    }
+}
+
+/// v [F][w] → mvb の入力(フレームごとに 1 本)。
+pub(crate) fn frames1(v: &[f32], w: usize) -> Vec<[&[f32]; 4]> {
+    v.chunks_exact(w).map(|x| [x, &[][..], &[][..], &[][..]]).collect()
+}
+
+/// mvb の行の塊(重みの塊 = 16 行 × 最大 1024 列 × f16 = 32 KB が L1 に載る)。
+const MVB_ROWS: usize = 16;
+
+/// 環 ring [R][w](R = 2 の冪・時刻 τ の行 = τ & (R − 1))を、時刻 t の手前の履歴を保ったまま need 行以上にする(束で回すとき = 束のフレーム数 + 先読みの深さ)。
+pub(crate) fn grow_ring(ring: &mut Vec<f32>, w: usize, need: usize, t: usize) {
+    let (ro, rn) = (ring.len() / w, need.next_power_of_two());
+    if rn <= ro {
+        return;
+    }
+    let mut nr = vec![0.0f32; rn * w];
+    for lag in 1..=ro.min(t) {
+        let tau = t - lag;
+        let (so, sn) = ((tau & (ro - 1)) * w, (tau & (rn - 1)) * w);
+        nr[sn..sn + w].copy_from_slice(&ring[so..so + w]);
+    }
+    *ring = nr;
 }
 
 /// mv の f16 の重みの版(同じ足し順)。
@@ -201,7 +255,7 @@ pub(crate) fn mv16(w: &[u16], segs: &[&[f32]], b: Option<&[f32]>, out: &mut [f32
     debug_assert_eq!(w.len(), out.len() * n);
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") && segs.iter().all(|s| s.len() % 8 == 0) {
-        unsafe { mv16_avx2(w, segs, n, b, out) };
+        unsafe { mv16_avx2(w, segs, n, b, out, 0, out.len()) };
         return;
     }
     let mut row = vec![0.0f32; n];
@@ -221,13 +275,12 @@ pub(crate) fn mv16(w: &[u16], segs: &[&[f32]], b: Option<&[f32]>, out: &mut [f32
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn mv16_avx2(w: &[u16], segs: &[&[f32]], n: usize, b: Option<&[f32]>, out: &mut [f32]) {
+unsafe fn mv16_avx2(w: &[u16], segs: &[&[f32]], n: usize, b: Option<&[f32]>, out: &mut [f32], r0: usize, rows: usize) {
     use core::arch::x86_64::*;
     unsafe {
-    let rows = out.len();
     let wp = w.as_ptr();
     let ld = |p: *const u16| _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i));
-    let mut r = 0;
+    let mut r = r0;
     while r + 4 <= rows {
         let mut a = [_mm256_setzero_ps(); 4];
         let mut o = 0;
@@ -271,7 +324,7 @@ pub(crate) fn mv(w: &[f32], segs: &[&[f32]], b: Option<&[f32]>, out: &mut [f32])
     debug_assert_eq!(w.len(), out.len() * n);
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && segs.iter().all(|s| s.len() % 8 == 0) {
-        unsafe { mv_avx2(w, segs, n, b, out) };
+        unsafe { mv_avx2(w, segs, n, b, out, 0, out.len()) };
         return;
     }
     for (r, y) in out.iter_mut().enumerate() {
@@ -298,12 +351,11 @@ unsafe fn hsum(v: core::arch::x86_64::__m256) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn mv_avx2(w: &[f32], segs: &[&[f32]], n: usize, b: Option<&[f32]>, out: &mut [f32]) {
+unsafe fn mv_avx2(w: &[f32], segs: &[&[f32]], n: usize, b: Option<&[f32]>, out: &mut [f32], r0: usize, rows: usize) {
     use core::arch::x86_64::*;
     unsafe {
-    let rows = out.len();
     let wp = w.as_ptr();
-    let mut r = 0;
+    let mut r = r0;
     while r + 4 <= rows {
         let mut a = [_mm256_setzero_ps(); 4];
         let mut o = 0;
@@ -437,6 +489,46 @@ struct Raw {
 
 unsafe impl Sync for Raw {}
 
+/// 頭 heads の注意: q [頭ごと DK](qv の li 番目 = 頭 h0 + li)→ ctx [HEADS][DV] の頭の行(他の頭の行は触らない・rank ごとに互いに素)。
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend(heads: std::ops::Range<usize>, qv: &[f32], logit: &mut Vec<f32>, tr: usize, mk: *const f32, mvv: *const f32, mk16: *const u16, mv16p: *const u16, kv16: bool, ctx: *mut f32) {
+    unsafe {
+        if logit.len() < tr {
+            logit.resize(tr, 0.0);
+        }
+        let sc = 1.0 / (DK as f32).sqrt();
+        for (li, hd) in heads.enumerate() {
+            let lg = &mut logit[..tr];
+            if kv16 {
+                mv16(std::slice::from_raw_parts(mk16.add(hd * tr * DK), tr * DK), &[&qv[li * DK..(li + 1) * DK]], None, lg);
+            } else {
+                mv(std::slice::from_raw_parts(mk.add(hd * tr * DK), tr * DK), &[&qv[li * DK..(li + 1) * DK]], None, lg);
+            }
+            let mut mx = f32::NEG_INFINITY;
+            for l in lg.iter_mut() {
+                *l *= sc;
+                mx = mx.max(*l);
+            }
+            let mut z = 0.0f32;
+            for l in lg.iter_mut() {
+                *l = (*l - mx).exp();
+                z += *l;
+            }
+            let mut acc = [0f32; DV];
+            if kv16 {
+                wsum16(lg, std::slice::from_raw_parts(mv16p.add(hd * tr * DV), tr * DV), &mut acc);
+            } else {
+                wsum(lg, std::slice::from_raw_parts(mvv.add(hd * tr * DV), tr * DV), &mut acc);
+            }
+            let ch = std::slice::from_raw_parts_mut(ctx.add(hd * DV), DV);
+            let iz = 1.0 / z;
+            for d in 0..DV {
+                ch[d] = acc[d] * iz;
+            }
+        }
+    }
+}
+
 impl Raw {
     unsafe fn slot(&self, i: usize, lag: usize) -> *mut f32 {
         unsafe { self.ring[i].add((self.t.wrapping_sub(lag) & self.rmask[i]) * CH) }
@@ -478,39 +570,7 @@ impl Raw {
             let s = &mut *self.sh.add(r);
             let nq = (s.h1 - s.h0) * DK;
             s.wq.mv(&[std::slice::from_raw_parts(self.ha, CH)], Some(&s.bq), &mut s.qv[..nq]);
-            if s.logit.len() < self.tr {
-                s.logit.resize(self.tr, 0.0);
-            }
-            let sc = 1.0 / (DK as f32).sqrt();
-            for (li, hd) in (s.h0..s.h1).enumerate() {
-                let lg = &mut s.logit[..self.tr];
-                if self.kv16 {
-                    mv16(std::slice::from_raw_parts(self.mk16.add(hd * self.tr * DK), self.tr * DK), &[&s.qv[li * DK..(li + 1) * DK]], None, lg);
-                } else {
-                    mv(std::slice::from_raw_parts(self.mk.add(hd * self.tr * DK), self.tr * DK), &[&s.qv[li * DK..(li + 1) * DK]], None, lg);
-                }
-                let mut mx = f32::NEG_INFINITY;
-                for l in lg.iter_mut() {
-                    *l *= sc;
-                    mx = mx.max(*l);
-                }
-                let mut z = 0.0f32;
-                for l in lg.iter_mut() {
-                    *l = (*l - mx).exp();
-                    z += *l;
-                }
-                let mut acc = [0f32; DV];
-                if self.kv16 {
-                    wsum16(lg, std::slice::from_raw_parts(self.mv16p.add(hd * self.tr * DV), self.tr * DV), &mut acc);
-                } else {
-                    wsum(lg, std::slice::from_raw_parts(self.mvv.add(hd * self.tr * DV), self.tr * DV), &mut acc);
-                }
-                let ch = std::slice::from_raw_parts_mut(self.ctx.add(hd * DV), DV);
-                let iz = 1.0 / z;
-                for d in 0..DV {
-                    ch[d] = acc[d] * iz;
-                }
-            }
+            attend(s.h0..s.h1, &s.qv[..nq], &mut s.logit, self.tr, self.mk, self.mvv, self.mk16, self.mv16p, self.kv16, self.ctx);
         }
     }
 
@@ -656,6 +716,92 @@ impl Net {
         }
         self.head.run(&self.hf, out);
         self.t += 1;
+    }
+
+    /// 束の F フレーム(xs [F][din])を step と同じ順の計算で通す → out [F][D_Y](段ごとに束のフレームを回し、重みは段ごとに 1 度だけ読む・1 bit 同じ)。
+    /// 分け方は 1 rank だけ(ファイル変換の流れ作業は組ごとに 1 スレッド)。
+    pub(crate) fn run_chunk(&mut self, xs: &[f32], din: usize, mem: &Memory, out: &mut [f32]) {
+        assert_eq!(self.shards.len(), 1, "束で回すのは 1 rank の分け方だけ");
+        let f = xs.len() / din;
+        let t0 = self.t;
+        for (r, b) in self.ring.iter_mut().zip(&self.w) {
+            grow_ring(r, CH, (b.k - 1) * b.d + f, t0);
+        }
+        let row = |ring: &[f32], t: usize| (t & (ring.len() / CH - 1)) * CH;
+        for j in 0..f {
+            let o = row(&self.ring[0], t0 + j);
+            self.inp.run(&xs[j * din..(j + 1) * din], &mut self.ring[0][o..o + CH]);
+        }
+        let s = &mut self.shards[0];
+        let (mut ab, mut gated, mut tmp) = (vec![0.0f32; f * 2 * CH], vec![0.0f32; f * CH], vec![0.0f32; f * CH]);
+        let (mut ha, mut hf, mut qv, mut ctx) = (vec![0.0f32; f * CH], vec![0.0f32; f * CH], vec![0.0f32; f * HEADS * DK], vec![0.0f32; f * HEADS * DV]);
+        for i in 0..12 {
+            let (d, k) = (self.w[i].d, self.w[i].k);
+            {
+                let rg = &self.ring[i];
+                let segs: Vec<[&[f32]; 4]> = (0..f)
+                    .map(|j| {
+                        let mut taps: [&[f32]; 4] = [&[]; 4];
+                        for (jj, tp) in taps.iter_mut().enumerate().take(k) {
+                            let o = row(rg, (t0 + j).wrapping_sub((k - 1 - jj) * d));
+                            *tp = &rg[o..o + CH];
+                        }
+                        taps
+                    })
+                    .collect();
+                s.wc[i].mvb(&segs, k, Some(&s.bc[i]), &mut ab);
+            }
+            for j in 0..f {
+                let (a2, gt) = (&ab[j * 2 * CH..(j + 1) * 2 * CH], &mut gated[j * CH..(j + 1) * CH]);
+                for c in 0..CH {
+                    let a = a2[c] * (1.0 + s.g[i][c]) + s.s[i][c];
+                    gt[c] = a.tanh() * (1.0 / (1.0 + (-a2[CH + c]).exp()));
+                }
+            }
+            s.wo[i].mvb(&frames1(&gated, CH), 1, Some(&s.bo[i]), &mut tmp);
+            for j in 0..f {
+                let so = row(&self.ring[i], t0 + j);
+                let dst: &mut [f32] = if i == ATTN_AFTER {
+                    &mut ha[j * CH..(j + 1) * CH]
+                } else if i == 11 {
+                    &mut hf[j * CH..(j + 1) * CH]
+                } else {
+                    let (lo, hi) = self.ring.split_at_mut(i + 1);
+                    let src = &lo[i][so..so + CH];
+                    let dn = row(&hi[0], t0 + j);
+                    let dst = &mut hi[0][dn..dn + CH];
+                    for c in 0..CH {
+                        dst[c] = src[c] + tmp[j * CH + c];
+                    }
+                    continue;
+                };
+                let src = &self.ring[i][so..so + CH];
+                for c in 0..CH {
+                    dst[c] = src[c] + tmp[j * CH + c];
+                }
+            }
+            if i == ATTN_AFTER {
+                s.wq.mvb(&frames1(&ha, CH), 1, Some(&s.bq), &mut qv);
+                for j in 0..f {
+                    unsafe {
+                        attend(0..HEADS, &qv[j * HEADS * DK..(j + 1) * HEADS * DK], &mut s.logit, mem.tr, mem.k.as_ptr(), mem.v.as_ptr(), mem.kh.as_ptr(), mem.vh.as_ptr(), !mem.kh.is_empty(), ctx[j * HEADS * DV..].as_mut_ptr());
+                    }
+                }
+                s.wa.mvb(&frames1(&ctx, HEADS * DV), 1, Some(&s.ba), &mut tmp);
+                for j in 0..f {
+                    let dn = row(&self.ring[ATTN_AFTER + 1], t0 + j);
+                    let dst = &mut self.ring[ATTN_AFTER + 1][dn..dn + CH];
+                    for c in 0..CH {
+                        dst[c] = ha[j * CH + c] + tmp[j * CH + c];
+                    }
+                }
+            }
+        }
+        let dout = out.len() / f.max(1);
+        for j in 0..f {
+            self.head.run(&hf[j * CH..(j + 1) * CH], &mut out[j * dout..(j + 1) * dout]);
+        }
+        self.t += f;
     }
 }
 

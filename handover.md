@@ -2,8 +2,8 @@
 
 - **オーナー(2026-12-05)**: 盲検の聴き比べ `results/snv_p144/ear` で「k64のほうが良さそう」、レイテンシが同じと答えた上で「差し替える」。記録は `results/snv_p144/verdict.yaml`。
 - **変わった書き出しは K3G の 1 つだけ**: `results/snv_p144_k3g16kv_f0_export`(`models/k3g/`・`weights.bin` `145,815,928 B`・sha256 `49098c22a101329484e754048163239269c7d761f1d52ccf551fa3052a75fc5c`・`manifest.json` `39,535 B`・sha256 `4f154f6db9278d75c5e026ad30b9931e02bda975d2865d1d3987f5acb9aae4b1`)。前段の追跡器は同梱で、`SnvStream::load` の呼び出しは同じ。遅延は 720 標本のまま。
-- **Rust の推論コードの変更**: `crates/lightvc-core/src/p30_model.rs` の符号の次元を書き出しから読む形に替えた(次元 32 の書き出しでは出力が 1 bit 同じ)。Windows でもモデルの試験を回す。
-- **アプリ担当が直す所**(作業ツリーから起動したときの既定名・配布物の `models/k3g` は package で新しくなる): `crates/lightvc-app/src/state.rs:76` と `crates/lightvc-clap/src/lib.rs:153` の `snv_p126_k3g16kv_export` → `snv_p144_k3g16kv_f0_export`。GUI のクレジット(`ui.rs` の `render_credits`)は `NOTICE` の `models/k3g` の段落(回路 `snv_p144{a,b,e}_c`・追跡器 `snv_p133_t5`)に合わせる。
+- **Rust の推論コードの変更**: `crates/lightvc-core/src/p30_model.rs` の符号の次元を書き出しから読む形に替えた(次元 32 の書き出しでは出力が 1 bit 同じ)。ファイル変換の流れ作業(`SnvStream::offline`)とまとめた登録(`enroll`)も追跡器の前段を通す(`process_chunk_v5`・逐次と 1 bit 同じ)。Windows でもモデルの試験を回す。
+- **アプリ担当が直す所**(作業ツリーから起動したときの既定名・配布物の `models/k3g` は package で新しくなる): `crates/lightvc-app/src/state.rs:76` と `crates/lightvc-clap/src/lib.rs:153` の `snv_p126_k3g16kv_export` → `snv_p144_k3g16kv_f0_export`。`crates/lightvc-app/src/cli.rs:64` の説明の文も同じ。GUI のクレジット(`ui.rs` の `render_credits`)は `NOTICE` の `models/k3g` の段落(回路 `snv_p144{a,b,e}_c`・追跡器 `snv_p133_t5`)に合わせる。
 - **Windows で取る物**: `scp -r ch160:/home/kojirotanaka/kjranyone/LightVC/results/snv_p144_k3g16kv_f0_export results/`
 
 ---
