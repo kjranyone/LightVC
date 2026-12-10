@@ -1,12 +1,12 @@
-//! paper_snv の製品経路(段 P・製品の既定は段 P144 の C5F-K64 = 門の書き出し snv_p126_gate_export + 追跡器を同梱した K3G snv_p144_k3g16kv_f0_export + snv_p123_s): 48 kHz・240 サンプルのブロック → 前段(p_front・定数と F0_MODE は書き出しから)→ 模型 → 出力部(rvoc・snv_p123_s / rvoc3hi)→ 240 サンプル。
+//! paper_snv の製品経路(段 P・製品の既定は段 P176 の 10 ms 版 = 門の書き出し snv_p126_gate_export + 追跡器を同梱した K3G snv_p176_k3g16kv_f0_export + 出力部 snv_p176_r240y): 48 kHz・240 サンプルのブロック → 前段(p_front・定数と F0_MODE は書き出しから)→ 模型 → 出力部(rvoc・snv_p176_r240y / rvoc3hi)→ 240 サンプル。
 //! 模型は書き出しの manifest の cfg.kind で選ぶ: kind なし = 製品の既定 E / C(p_model・P11)・"p30" = 研究の基準の型 snv_p30_c(p30_model)・
 //! "k3g" = 研究の候補 K3G(k3g_model = p30 の型の組の平均 + 門が開いたフレームの錨・固定の窓の包絡 p_fixenv を読む組は源と登録の波形からその包絡も作る)。
 //! 前段も書き出しの manifest の cfg.kind で選ぶ: kind なし = 前段 v3・"gate" = 門と重みつきの前段(p_gate・研究の形 +mask:<門>)。門は源と操作者の登録だけに掛け、目標の参照は前段 v3(snv_p1_eval.System.prep)。
 //! 特徴の変換は training/train_snv_p1.to_y と snv_p1_eval.convert と同じ: Y = [(c0 − C0_SIL)/10, 包絡 1..25 / 10, 周期性 ×有声]・lf = ln(f0 / 200)・C の高さと励起は k 半音上。
 //! 登録(操作者・目標の参照)は波形を同じ前段に通した特徴から(発話ごとに新しい前段)。端から端の一致検査の固定の入出力 = training/export_snv_stream.py(p30 は export_snv_p30.py・門は export_snv_gate.py・K3G は export_snv_k3g.py)。
-//! アルゴリズム遅延 = ブロック HOP + rvoc の DELAY(前段と模型の先読み 0)。
+//! アルゴリズム遅延 = ブロック HOP + rvoc の DELAY(前段と模型の先読み 0・10 ms 版は 240 + 240 = 480 サンプル = 10.0 ms)。
 //! 描画器の後に出力の番(out_guard・段 P95・既定は入・足す遅延 0・模型に渡す値は変えない)を掛ける: 入力の動きが裏付けない大きさの出力を下げ、尖頭値を 1.0 の内側に収める。
-//! 描画器の界面の包絡の平滑(段 P95 step e・既定は入): 描画器 rvoc3hi は包絡の行をフレーム方向に平滑した条件で学習した(manifest の const.env_smooth)。同じ重みの因果の 3 点の平滑を、描画器に渡す包絡の 25 行に掛ける(模型に渡す値は変えない)。
+//! 描画器の界面の包絡の平滑(manifest の const.env_smooth): 既定の出力部 snv_p176_r240y は平滑なし(env_smooth = 0.0)。平滑ありの書き出し(snv_p123_s 等・env_smooth = 0.25)を読むときだけ同じ重みの因果の 3 点平滑を掛ける(模型に渡す値は変えない)。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -157,6 +157,10 @@ struct Render {
     ek0: Option<([f32; 4], [f32; 3])>,
     e1e: Option<(f32, f32, Option<f32>)>,
     c0x: Option<(f32, Option<(f32, f32)>)>,
+    /// 描画器の時刻規約(段 P177・manifest の const.sync_f0): 平滑した包絡の重心 t−1 に高さ・有声・周期性を揃えて学んだ描画器には、それらをフレーム 1 つ遅らせて渡す。
+    sync: Option<Option<(f32, f32, f32, [f32; 4])>>,
+    /// 半フレームの規約(段 P176 step d・manifest の const.half): 包絡を t−1 と t の 2 点で平均し、高さ(幾何平均・片方だけ有声ならその値)と周期性(2 点の平均)も t−0.5 に揃えて渡す。
+    half: Option<Option<([f32; D_ENV], f32, [f32; 4])>>,
 }
 
 impl Render {
@@ -175,7 +179,17 @@ impl Render {
             (fr.f0, v, lfk)
         };
         self.cond[..D_ENV].copy_from_slice(&yo[..D_ENV]);
-        if let Some((w, h)) = self.ek.as_mut() {
+        let mut hv: Option<(f32, [f32; 4])> = None;
+        if let Some(st) = self.half.as_mut() {
+            let cur_e: [f32; D_ENV] = std::array::from_fn(|j| yo[j]);
+            let cur_p = [yo[25], yo[26], yo[27], yo[28]];
+            let (pe, pf, pp) = st.replace((cur_e, f0_r, cur_p)).unwrap_or((cur_e, f0_r, cur_p));
+            for j in 0..D_ENV {
+                self.cond[j] = 0.5 * (pe[j] + cur_e[j]);
+            }
+            let fh = if pf > 0.0 && f0_r > 0.0 { (pf * f0_r).sqrt() } else if f0_r > 0.0 { f0_r } else { pf };
+            hv = Some((fh, std::array::from_fn(|j| 0.5 * (pp[j] + cur_p[j]))));
+        } else if let Some((w, h)) = self.ek.as_mut() {
             let cur: [f32; D_ENV] = std::array::from_fn(|j| yo[j]);
             for j in 0..D_ENV {
                 self.cond[j] = w[0] * cur[j] + w[1] * h[2][j] + w[2] * h[1][j] + w[3] * h[0][j];
@@ -208,10 +222,21 @@ impl Render {
             self.cond[0] = w[0] * cur + w[1] * h[2] + w[2] * h[1] + w[3] * h[0];
             *h = [h[1], h[2], cur];
         }
+        let cur = match hv {
+            Some((fh, ph)) => {
+                let vh = if fh > 0.0 { 1.0 } else { 0.0 };
+                (fh, vh, if fh > 0.0 { (fh.max(1.0) / 200.0).ln() + k * LN2_12 } else { 0.0 }, ph)
+            }
+            None => (f0_r, v_r, lfk_r, [yo[25], yo[26], yo[27], yo[28]]),
+        };
+        let (f0_r, v_r, lfk_r, per_r) = match self.sync.as_mut() {
+            Some(prev) => prev.replace(cur).unwrap_or(cur),
+            None => cur,
+        };
         self.cond[25] = lfk_r;
         self.cond[26] = v_r;
         for j in 0..4 {
-            self.cond[27 + j] = yo[25 + j].clamp(0.0, 1.5) * v_r;
+            self.cond[27 + j] = per_r[j].clamp(0.0, 1.5) * v_r;
         }
         let f0k = if f0_r > 0.0 { f0_r * (k / 12.0).exp2() } else { 0.0 };
         prof!(EXC, self.exc.block(f0k, &mut self.e));
@@ -324,13 +349,13 @@ impl Prep<'_> {
         let cs = c0_sil();
         let blk = |tt: usize| &pcm[tt * HOP..(tt + 1) * HOP];
         std::thread::scope(|sc| {
-            let (tx, rx) = sync_channel::<Vec<Option<Vec<f64>>>>(DEPTH);
+            let (tx, rx) = sync_channel::<Vec<(Option<Vec<f64>>, Option<Vec<f64>>)>>(DEPTH);
             let has_gate = gt.is_some();
             if let Some(mut g) = gt {
                 sc.spawn(move || {
                     crate::affinity::pin_current_for_batch();
                     for c0 in (0..t).step_by(CHUNK) {
-                        let ms = (c0..(c0 + CHUNK).min(t)).map(|tt| g.step(blk(tt)).map(<[f64]>::to_vec)).collect();
+                        let ms = (c0..(c0 + CHUNK).min(t)).map(|tt| (g.step(blk(tt)).map(<[f64]>::to_vec), g.cmask().map(<[f64]>::to_vec))).collect();
                         if tx.send(ms).is_err() {
                             return;
                         }
@@ -358,8 +383,8 @@ impl Prep<'_> {
             let workers = if gated { FRONT_WORKERS_GATED } else { FRONT_WORKERS };
             for c0 in (0..t).step_by(CHUNK) {
                 let end = (c0 + CHUNK).min(t);
-                let ms = if has_gate { masks.next().expect("門の重み") } else { vec![None; end - c0] };
-                let mr: Vec<Option<&[f64]>> = ms.iter().map(|m| m.as_deref()).collect();
+                let ms = if has_gate { masks.next().expect("門の重み") } else { vec![(None, None); end - c0] };
+                let mr: Vec<Option<&[f64]>> = ms.iter().map(|m| m.0.as_deref()).collect();
                 let x = &pcm[c0 * HOP..end * HOP];
                 let frs = match self.v5 {
                     Some((_, veto)) => fr.process_chunk_v5(x, &mr, &trks.next().expect("追跡器の読み"), veto, workers),
@@ -372,7 +397,7 @@ impl Prep<'_> {
                         y[c * t + tt] = yy[c];
                     }
                     if let (Some(fx), Some(yc)) = (fx.as_mut(), yc.as_mut()) {
-                        to_yc(&fx.step(b), &yy, &mut yk);
+                        to_yc(&fx.step_g(b, ms[tt - c0].1.as_deref()), &yy, &mut yk);
                         for c in 0..D_Y {
                             yc[c * t + tt] = yk[c];
                         }
@@ -439,7 +464,7 @@ pub struct SnvStream {
 
 impl SnvStream {
     pub const BLOCK: usize = HOP;
-    pub const LATENCY_SAMPLES: usize = HOP + 2 * HOP;
+    pub const LATENCY_SAMPLES: usize = HOP + HOP;
     /// 選べる固定の半音の範囲。
     pub const SEMITONES_MIN: f32 = -12.0;
     pub const SEMITONES_MAX: f32 = 12.0;
@@ -449,6 +474,9 @@ impl SnvStream {
         let c = &man["const"];
         let num = |k: &str| c[k].as_f64().with_context(|| format!("const {k}"));
         let esm = c["env_smooth"].as_f64().unwrap_or(0.0) as f32;
+        let sync = c.get("sync_f0").and_then(|v| v.as_bool()).unwrap_or(false);
+        let half = c.get("half").and_then(|v| v.as_bool()).unwrap_or(false);
+        anyhow::ensure!(!(half && esm > 0.0), "半フレームの規約の描画器は 3 点の平滑と組まない");
         let voc_delay = c.get("DELAY").and_then(|v| v.as_u64()).unwrap_or(DELAY as u64) as usize;
         let exc = Excite::new(num("H_MAX")? as f32, num("H_ROLL")? as f32, num("K_MAX")? as usize, 1);
         let m_man: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(model.join("manifest.json")).context("model の manifest")?)?;
@@ -463,12 +491,18 @@ impl SnvStream {
             _ => None,
         };
         let model = Model::load(model)?;
-        let (fix, fix20) = (model.fixenv(), model.fix20());
+        let gate = Gate::load(front)?;
+        let (mut fix, fix20) = (model.fixenv(), model.fix20());
+        if let (Some(f), true) = (fix.as_mut(), gate.as_ref().is_some_and(|g| g.cmask().is_some())) {
+            f.enable_gain()?;
+        }
         let r = Render {
             exc, voc: RVoc::load(voc)?, cond: vec![0.0; D_COND], e: vec![0.0; 2 * HOP], noise: None, copy: false, guard: Some(OutGuard::default()), esm, esm_on: true, eh: None, ek: None, ek0: None, e1e: None, c0x: None,
+            sync: if sync { Some(None) } else { None },
+            half: if half { Some(None) } else { None },
         };
         Ok(Self {
-            front_dir: front.to_path_buf(), v5, model_f0, par: 0, target_v4, front: front_p, gate: Gate::load(front)?, fix, fix20, model, r, voc_delay, k: 0.0,
+            front_dir: front.to_path_buf(), v5, model_f0, par: 0, target_v4, front: front_p, gate, fix, fix20, model, r, voc_delay, k: 0.0,
             y: vec![0.0; D_Y], yc: vec![0.0; D_Y], a: vec![0.0; D_A], yo: vec![0.0; D_Y], prog: [P_NOMINAL; 2],
         })
     }
@@ -614,6 +648,15 @@ impl SnvStream {
         self.r.eh = None;
     }
 
+    /// 描画器の時刻規約(段 P177): 高さ・有声・周期性をフレーム 1 つ遅らせて渡すか(既定 = 描画器の manifest の const.sync_f0)。
+    pub fn set_f0_sync(&mut self, on: bool) {
+        self.r.sync = on.then_some(None);
+    }
+
+    pub fn f0_sync(&self) -> bool {
+        self.r.sync.is_some()
+    }
+
     /// 描画器の manifest の包絡の平滑の重み w(0 = 平滑なしで学習した描画器)。
     /// 診断(段 P96): 界面の平滑をフレーム t・t−1・t−2・t−3 の重みで差し替える。製品の経路は使わない。
     pub fn set_env_kernel(&mut self, w: Option<[f32; 4]>) {
@@ -673,7 +716,8 @@ impl SnvStream {
         let (v, lf) = to_y(&fr, &mut self.y);
         let lfk = lf + self.k * LN2_12 * v;
         if let Some(f) = self.fix.as_mut() {
-            prof!(FIXENV, to_yc(&f.step(x), &self.y, &mut self.yc));
+            let mc = self.gate.as_ref().and_then(Gate::cmask);
+            prof!(FIXENV, to_yc(&f.step_g(x, mc), &self.y, &mut self.yc));
         }
         let c0_20 = self.fix20.as_mut().map(|f| (f.step(x)[0] - c0_sil()) / 10.0);
         let yc = self.fix.is_some().then_some(self.yc.as_slice());
@@ -730,7 +774,7 @@ impl SnvStream {
         let blk = |t: usize| &xin[t * HOP..(t + 1) * HOP];
         crate::affinity::pin_current_for_batch();
         std::thread::scope(|sc| {
-            let (gtx, grx) = sync_channel::<Vec<(Option<Vec<f64>>, bool, f64)>>(DEPTH);
+            let (gtx, grx) = sync_channel::<Vec<(Option<Vec<f64>>, bool, f64, Option<Vec<f64>>)>>(DEPTH);
             let mut gate = gate.as_mut();
             sc.spawn(move || {
                 crate::affinity::pin_current_for_batch();
@@ -742,9 +786,9 @@ impl SnvStream {
                         .map(|t| match gate.as_deref_mut() {
                             Some(g) => {
                                 let m = g.step(blk(t)).map(<[f64]>::to_vec);
-                                (m, g.last().1, g.last_prob())
+                                (m, g.last().1, g.last_prob(), g.cmask().map(<[f64]>::to_vec))
                             }
-                            None => (None, false, 0.0),
+                            None => (None, false, 0.0, None),
                         })
                         .collect();
                     if gtx.send(gs).is_err() {
@@ -790,14 +834,15 @@ impl SnvStream {
                     let fs: Vec<Feat> = gs
                         .iter()
                         .zip(frs)
-                        .map(|(&(_, open, gate_p), fr)| {
+                        .map(|((_, open, gate_p, wc), fr)| {
+                            let (open, gate_p) = (*open, *gate_p);
                             let x = blk(t);
                             t += 1;
                             let mut y = [0.0f32; D_Y];
                             let (v, lf) = to_y(&fr, &mut y);
                             let mut yc = [0.0f32; D_Y];
                             if let Some(f) = fix.as_mut() {
-                                to_yc(&f.step(x), &y, &mut yc);
+                                to_yc(&f.step_g(x, wc.as_deref()), &y, &mut yc);
                             }
                             let c0_20 = fix20.as_mut().map(|f| (f.step(x)[0] - c0_sil()) / 10.0);
                             Feat { fr, y, yc, c0_20, v, lfk: lf + k * LN2_12 * v, open, gate_p }
@@ -876,9 +921,9 @@ impl SnvStream {
 mod tests {
     use super::*;
 
-    /// 製品(段 P144 の C5F-K64・2026-12-05 採用)の変換網の書き出し: K3G = snv_p144{a,b,e}_c(符号の次元 64)に追跡器 t5(前段 v5 + 倍読みの拒否)を同梱(training/export_snv_k3g.py --f0v5-embed)。
+    /// 製品(段 P176 10 ms 版・2026-12-10 採用)の変換網の書き出し: K3G = snv_p144{a,b,e}_c(符号の次元 64)に追跡器 t5(前段 v5 + 倍読みの拒否)を同梱し、出力部 snv_p176_r240y(平滑なし・DELAY 240)の fixture を持つ。
     /// fixture_stream = 音楽なし・fixture_stream_music = 音楽つき(門が開く)。前段・K3G・描画器の 3 つのディレクトリだけで前段 v5_veto が選ばれる。
-    const PROD: &str = "results/snv_p144_k3g16kv_f0_export";
+    const PROD: &str = "results/snv_p176_k3g16kv_f0_export";
 
     fn root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -1029,14 +1074,14 @@ mod tests {
         gate(&fm, "k3g", "gate", &[(on + off) / 2, on + 1, off + 1]);
     }
 
-    /// 3 つのディレクトリで組むと前段 v5_veto が選ばれ、アルゴリズム遅延が 720 サンプルである事。fixture が無ければ None。
+    /// 3 つのディレクトリで組むと前段 v5_veto が選ばれ、アルゴリズム遅延が 480 サンプルである事。fixture が無ければ None。
     fn prod(name: &str) -> Option<(PathBuf, serde_json::Value)> {
         let fx = root().join(PROD).join(name);
         let sh = open(&fx)?;
         assert!(sh.get("f0v5").is_none(), "製品の fixture に別ディレクトリの追跡器の指定が在る");
         let p = |k: &str| root().join(sh[k].as_str().unwrap());
         let s = SnvStream::load(&p("front"), &p("model"), &p("voc")).unwrap();
-        assert_eq!((s.f0_kind(), s.model_f0(), s.latency_samples(), SnvStream::LATENCY_SAMPLES), ("v5_veto", Some("v5_veto"), 720, 720));
+        assert_eq!((s.f0_kind(), s.model_f0(), s.latency_samples(), SnvStream::LATENCY_SAMPLES), ("v5_veto", Some("v5_veto"), 480, 480));
         Some((fx, sh))
     }
 
@@ -1067,7 +1112,8 @@ mod tests {
             let Some(sh) = open(&fx) else { return };
             let p = |k: &str| root().join(sh[k].as_str().unwrap());
             let s = SnvStream::load(&p("front"), &p("model"), &p("voc")).unwrap();
-            assert_eq!((s.f0_kind(), s.latency_samples()), ("v5_veto", 720));
+            assert_eq!((s.f0_kind(), s.latency_samples()), ("v5_veto", HOP + s.voc_delay));
+            eprintln!("候補({} {name}): アルゴリズム遅延 {} サンプル = {:.1} ms", d.display(), s.latency_samples(), s.latency_samples() as f64 / 48.0);
             let Some((sc, rel)) = parity(&fx, "k3g", "gate", Some(0)) else { return };
             eprintln!("候補({} {name}): 全体の振幅のスペクトログラムの相対の差 {sc:.2e}・波形の最大差 RMS の {:.3} %", d.display(), 100.0 * rel);
             assert!(rel < 1e-2, "{name}: 波形の最大差 RMS の {} %", 100.0 * rel);

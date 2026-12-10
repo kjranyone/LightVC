@@ -43,9 +43,14 @@ copies three exported parts into models/ of the distribution:
     estimator of WORLD (M. Morise; modified BSD). No recording of real speech was
     used to train it.
 
-  - models/rvoc3hi — vocoder snv_p123_s (step 20000), fine-tuned from rvoc3hi
-    (step 330000) on speech and non-verbal vocalizations generated with
-    Irodori-TTS-v4.1-Small (Aratako; MIT) by the 564 fictional voices above.
+  - models/rvoc3hi — vocoder snv_p176_r240y (step 20000, successor in product
+    lineage rvoc3hi -> snv_p123_s -> snv_p176_r240 -> snv_p176_r240y):
+    trained as snv_p176_r240 (20000 steps from rvoc3hi step 330000 without
+    envelope smoothing, delay 240) and then fine-tuned for 20000 steps as
+    snv_p176_r240y on speech and non-verbal vocalizations generated with
+    Irodori-TTS-v4.1-Small (Aratako; MIT) by the 564 fictional voices above,
+    with half of the conditioning envelopes replaced by outputs of the
+    models/k3g converter above on the pseudo-operator speech.
     The base checkpoint rvoc3hi (step 330000) was trained on:
       - a non-public dataset of real speech, which is not distributed;
       - speech generated with Irodori-TTS-600M-v3-VoiceDesign (Aratako; MIT)

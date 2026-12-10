@@ -1,6 +1,6 @@
-# 出力部(レンダラ)— 因果・CPU・48kHz の生成型 (status: ADOPTED・rev3・2026-11-28)
+# 出力部(レンダラ)— 因果・CPU・48kHz の生成型 (status: ADOPTED・rev4・2026-12-10)
 
-> 2026-11-28 更新([paper_snv.md](paper_snv.md) 段 P123・P126): `rvoc3hi`(step 330k)から Irodori-TTS-v4.1-Small の架空声で左寄せ包絡(`env_smooth = 0.25`)・時刻同期(`delay = 480`・`f0[t-1]`・`per[t-1]`)・教師 `harvest` `f0` のまま 20k step 追い学習した **`snv_p123_s`(`results/snv_p123_s/export_20k`)** が、教師写し PESQ `3.6499`・因果写し `3.5404`・耳の関門(2026-11-28「うーん、ええんちゃう」)を通過して製品に採用された。以下は元の `rvoc` 設計記録(2026-11-01 リセット前の耳記録は撤回)。
+> 2026-12-10 更新([paper_snv.md](paper_snv.md) 段 P176): 平滑なし・時刻 `t` 揃え・`delay = 240` の描画器 `snv_p176_r240`(`rvoc3hi` から 20k 歩)を、製品 `C5F-K64` の変換網出力 `data/snv_p176_y` 条件(確率 0.5)で 20k 歩学び足した **`snv_p176_r240y`(`results/snv_p176_r240y/export_20k`・`env_smooth = 0`・`delay = 240`・アルゴリズム遅延 `480` 標本 = `10.0 ms`)** が、写し錨 PESQ `3.571`・変換着地 `M +0.068`・耳の関門(2026-12-10「10ms版、いいじゃん」)を通過して製品に採用された。前の製品(2026-11-28 採用・[paper_snv.md](paper_snv.md) 段 P123・P126): `rvoc3hi`(step 330k)から Irodori-TTS-v4.1-Small の架空声で左寄せ包絡(`env_smooth = 0.25`)・時刻同期(`delay = 480`・`f0[t-1]`・`per[t-1]`)・教師 `harvest` `f0` のまま 20k step 追い学習した `snv_p123_s`(`results/snv_p123_s/export_20k`)。以下は元の `rvoc` 設計記録(2026-11-01 リセット前の耳記録は撤回)。
 
 オーナー判断(2026-10-02): 波形を運ぶピッチ演算子は透明にならない(非因果 PSOLA でも ±4 半音の往復で PESQ 1.7〜2.6)→ 有声音の速い構造は出力部が生成し、揺らぎ・質感は分布を合わせる目的関数(GAN 型)で学ぶ。「異論無い」。全体は a2vc.md(削除済み)、構音は artic_inv.md(削除済み)。
 

@@ -1,6 +1,6 @@
 //! CLI argument parsing and subcommand dispatch.
 //!
-//! 製品の経路は paper_snv の段 P126(門と重みつきの前段 v4_dual → K3G-v4 → 出力部 snv_p123_s・`lightvc_core::snv_stream::SnvStream`)だけ。
+//! 製品の経路は paper_snv の段 P176 10 ms 版(門と重みつきの前段＋追跡器 v5_veto → C5F-K64 → 出力部 snv_p176_r240y・`lightvc_core::snv_stream::SnvStream`)だけ。
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -18,7 +18,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// paper_snv の製品経路(段 P126: 前段 v4_dual → K3G-v4 → snv_p123_s)のオフライン変換: WAV(48 kHz)→ WAV。240 サンプル単位の流しをそのまま通す。
+    /// paper_snv の製品経路(段 P176 10 ms 版: 前段 v5_veto → C5F-K64 → snv_p176_r240y)のオフライン変換: WAV(48 kHz)→ WAV。240 サンプル単位の流しをそのまま通す。
     Snv(SnvCmd),
     /// paper_snv の製品経路のリアルタイム変換(マイク → 48 kHz・240 サンプル単位 → スピーカー)。
     RealtimeSnv(RealtimeSnvCmd),
@@ -61,10 +61,10 @@ pub struct SnvModel {
     /// 前段と門(既定 = 実行形式の隣の models/front_gate → results/snv_p126_gate_export)
     #[arg(long, default_value_os_t = default_export(0))]
     pub front: std::path::PathBuf,
-    /// 変換網 K3G-v4(既定 = models/k3g → results/snv_p126_k3g16kv_export)
+    /// 変換網 C5F-K64 + 追跡器(既定 = models/k3g → results/snv_p176_k3g16kv_f0_export)
     #[arg(long, default_value_os_t = default_export(1))]
     pub model: std::path::PathBuf,
-    /// 出力部 snv_p123_s(既定 = models/rvoc3hi → results/snv_p123_s/export_20k)
+    /// 出力部 snv_p176_r240y(既定 = models/rvoc3hi → results/snv_p176_r240y/export_20k)
     #[arg(long, default_value_os_t = default_export(2))]
     pub voc: std::path::PathBuf,
     /// 操作者の登録(自分の普通の発話・計 30 秒程度・複数可)。realtime-snv では必須。

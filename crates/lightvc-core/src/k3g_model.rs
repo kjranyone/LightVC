@@ -3,6 +3,7 @@
 //! envc の印の組の符号だけ固定の窓の包絡(p_fixenv)の特徴 yc を読む(源・操作者の登録・目標の構造の鍵)。C の構造の z と値・錨は元の包絡 y。
 //! 門が開いたフレームは、平均の代わりに源の包絡の一律の伸縮(錨・training/snv_p0c_anchor.warp_env・α は登録の定数 = 操作者と目標の有声の平均の包絡から fit_alpha)を出す(System.fallback の anch)。
 //! 錨は全ての組で同じなので平均の後に 1 回だけ差し替える(Ens との差は f32 の丸めの 4.8e-7 = export_snv_k3g.py が確かめる)。重みと一致検査 = training/export_snv_k3g.py。
+//! cfg.anch_min(段 P148 step b2 の瞬時の錨・fb anchm / anchmu)が在れば、門が閉じて p ≥ thr(unvoiced_only なら源の無声も)のフレームで、錨の c0 が平均の c0 より小さいときだけ錨に替える(静かな方)。
 
 use std::path::Path;
 
@@ -171,6 +172,7 @@ pub(crate) struct Mixer<'a> {
     anchor: &'a Anchor,
     c0bg: Option<&'a mut C0Bg>,
     n: usize,
+    anch_min: Option<(f64, bool)>,
 }
 
 impl Mixer<'_> {
@@ -204,6 +206,16 @@ impl Mixer<'_> {
         }
         if let Some((lam, d)) = act_c0 {
             y_out[0] = (1.0 - lam) * y_out[0] + lam * d;
+        }
+        if let Some((thr, unv)) = self.anch_min
+            && gate_p >= thr
+            && (!unv || v <= 0.5)
+        {
+            let mut w = [0.0f32; D_Y];
+            self.anchor.apply(y, &mut w);
+            if w[0] < y_out[0] {
+                y_out.copy_from_slice(&w);
+            }
         }
     }
 }
@@ -273,6 +285,7 @@ pub struct K3gModel {
     anchor: Anchor,
     fix: Option<FixEnv>,
     c0bg: Option<C0Bg>,
+    anch_min: Option<(f64, bool)>,
     team: Team,
 }
 
@@ -300,7 +313,9 @@ impl K3gModel {
         ensure!(!ms.is_empty(), "組が無い");
         let fix = if ms.iter().any(|m| m.envc) { Some(FixEnv::new(&ts, &cfg["fixed_env"])?) } else { None };
         let c0bg = if fb == "c0bg+anch" { Some(C0Bg::new(&ts, &cfg["c0bg"])?) } else { None };
-        Ok(Self { ms, anchor: Anchor::new(&ts, &cfg["anchor"])?, fix, c0bg, team: Team::new(1) })
+        let am = &cfg["anch_min"];
+        let anch_min = if am.is_null() { None } else { Some((num(am, "thr")?, am["unvoiced_only"].as_bool().context("cfg.anch_min.unvoiced_only")?)) };
+        Ok(Self { ms, anchor: Anchor::new(&ts, &cfg["anchor"])?, fix, c0bg, anch_min, team: Team::new(1) })
     }
 
     /// 組の数。
@@ -334,7 +349,7 @@ impl K3gModel {
     /// 組を別のスレッドで回すための分け: (組・平均と錨)。
     pub(crate) fn split(&mut self) -> (&mut [Member], Mixer<'_>) {
         let n = self.ms.len();
-        (&mut self.ms, Mixer { anchor: &self.anchor, c0bg: self.c0bg.as_mut(), n })
+        (&mut self.ms, Mixer { anchor: &self.anchor, c0bg: self.c0bg.as_mut(), n, anch_min: self.anch_min })
     }
 
     /// 操作者の登録: y [D_Y][t]・固定の窓の包絡つきの yc [D_Y][t]・有声 [t](チャンネル優先)→ 組ごとの統計と錨の平均。組は互いに独立なので並べて測る(1 bit 同じ)。
@@ -420,7 +435,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
     fn anchor_selftest() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p144_k3g16kv_f0_export");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p176_k3g16kv_f0_export");
         if !dir.join("manifest.json").exists() {
             eprintln!("skip: {} が無い(training/export_snv_k3g.py)", dir.display());
             return;
@@ -442,11 +457,11 @@ mod tests {
         assert!(d1 < 1e-4 && an.fit(&c, &c) == 1.0 && (back - 1.2).abs() <= 0.02);
     }
 
-    /// 製品(段 P144 の C5F-K64・前段 v5 の読みで学んだ符号の次元 64 の snv_p144{a,b,e}_c・追跡器を同梱した書き出し)の段ごとの一致(組ごとの操作者の統計・目標の構造・符号の文脈・演奏・回路の出力、錨の平均と α、平均と錨の差し替えの後の出力・1 / 2 / 4 スレッド)。
+    /// 製品(段 P176 10 ms 版・C5F-K64 相当の変換網・前段 v5 の読みで学んだ符号の次元 64 の snv_p144{a,b,e}_c・追跡器を同梱した書き出し)の段ごとの一致(組ごとの操作者の統計・目標の構造・符号の文脈・演奏・回路の出力、錨の平均と α、平均と錨の差し替えの後の出力・1 / 2 / 4 スレッド)。
     #[test]
     #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
     fn parity_with_python_model() {
-        parity_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p144_k3g16kv_f0_export"));
+        parity_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/snv_p176_k3g16kv_f0_export"));
     }
 
     /// 候補の書き出し(LVC_K3G_CAND)の段ごとの一致: LVC_K3G_CAND=results/<書き出し> cargo test --release -p lightvc-core --features model-tests parity_with_python_model_cand -- --ignored

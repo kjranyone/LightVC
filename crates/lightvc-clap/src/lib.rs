@@ -1,7 +1,7 @@
 //! LightVC VST3 Plugin
 //!
 //! Real-time voice conversion as a VST3 audio effect.
-//! 変換は paper_snv の製品経路 `SnvStream`(門と重みつきの前段 → K3G = 符号と回路の 3 組の平均 → rvoc3hi・48 kHz・240 サンプル・4 スレッドで実時間)。
+//! 変換は paper_snv の製品経路 `SnvStream`(門と重みつきの前段＋追跡器 v5_veto → C5F-K64 → 出力部 snv_p176_r240y・48 kHz・240 サンプル・遅延 480 サンプル = 10.0 ms・4 スレッドで実時間)。
 //! 登録 = 操作者の普通の発話の WAV と目標の声の参照の WAV(計 20 秒以上)。
 //! Uses nice-plug + nice-plug-egui.
 
@@ -150,8 +150,8 @@ fn resolve_export(user: &str, sub: &str) -> String {
         ("models", sub),
         ("results", match sub {
             "front_gate" => "snv_p126_gate_export",
-            "k3g" => "snv_p126_k3g16kv_export",
-            _ => "snv_p123_s/export_20k",
+            "k3g" => "snv_p176_k3g16kv_f0_export",
+            _ => "snv_p176_r240y/export_20k",
         }),
     ]
     .iter()

@@ -73,8 +73,8 @@ pub struct SnvSettings {
 /// 製品の書き出し(配布物の models/ の名前, 作業ツリーの results/ の名前)。
 pub const EXPORTS: [(&str, &str); 3] = [
     ("front_gate", "snv_p126_gate_export"),
-    ("k3g", "snv_p126_k3g16kv_export"),
-    ("rvoc3hi", "snv_p123_s/export_20k"),
+    ("k3g", "snv_p176_k3g16kv_f0_export"),
+    ("rvoc3hi", "snv_p176_r240y/export_20k"),
 ];
 
 /// 書き出しの既定の場所: 実行形式の隣(と 3 つ上まで)の models/ → %APPDATA%\LightVC\models → カレントの results/ → 実行形式の上の results/。見つからなければ results/ の相対パス。

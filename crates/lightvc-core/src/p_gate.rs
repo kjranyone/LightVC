@@ -2,6 +2,8 @@
 //! 門の網と重みの網(train_snv_mask.MaskNet = train_snv_sep.Front → inp → LayerNorm と因果の膨張畳み込みと GELU の段 → LayerNorm → head)を 5 ms ずつ流す。
 //! 門の確率(f64 の sigmoid)≥ thr が on フレーム続いたら開き、< thr が off フレーム続いたら閉じる(train_snv_mask.hysteresis)。
 //! 開いたフレームだけ重み √sigmoid(重みのロジット)を p_front::process_block_masked に渡す(閉じたフレームは前段 v3 と同じ計算)。重みと一致検査 = training/export_snv_gate.py。
+//! 書き出しの cfg.cmask があれば、録音の経路の升の選びの推定器(paper_snv 命題 6d・6e・training/train_snv_p153_mask.CMask の条件なしの網・同じ Front と MaskNet の形)を 3 本目の網として毎フレーム流し、
+//! 重み m_c = √sigmoid を全てのフレームに掛ける(開いたフレームは門の重み × m_c・閉じたフレームは m_c = training/snv_cmask.fwm)。m_c は固定の窓の包絡の帯の通過の比にも使う(cmask)。書き出し = training/export_snv_cmask.py。
 
 use std::path::Path;
 
@@ -170,6 +172,7 @@ pub struct Gate {
     front: NetFront,
     g: MaskNet,
     m: MaskNet,
+    cm: Option<MaskNet>,
     on: usize,
     off: usize,
     thr: f64,
@@ -179,7 +182,10 @@ pub struct Gate {
     feat: Vec<f32>,
     zg: Vec<f32>,
     zm: Vec<f32>,
+    zc: Vec<f32>,
     w: Vec<f64>,
+    wc: Vec<f64>,
+    wo: Vec<f64>,
     open: bool,
     mon: bool,
     c_on: usize,
@@ -189,16 +195,20 @@ pub struct Gate {
     team: Option<Team>,
 }
 
-/// 門の網と重みの網を 2 つのスレッドで並べるときの生のポインタ(互いに素な網と出力・Team::run の前後で同期)。
-struct Pair(*mut MaskNet, *mut MaskNet, *const f32, *mut f32, *mut f32);
+/// 門の網・重みの網(・経路の推定器)を別々のスレッドで並べるときの生のポインタ(互いに素な網と出力・Team::run の前後で同期)。
+struct Nets(*mut MaskNet, *mut MaskNet, *mut MaskNet, *const f32, *mut f32, *mut f32, *mut f32);
 
-unsafe impl Sync for Pair {}
+unsafe impl Sync for Nets {}
 
-impl Pair {
+impl Nets {
     unsafe fn run(&self, r: usize) {
         unsafe {
-            let x = std::slice::from_raw_parts(self.2, D_IN);
-            if r == 0 { (*self.0).step(x, Some(std::slice::from_raw_parts_mut(self.3, 1))) } else { (*self.1).step(x, Some(std::slice::from_raw_parts_mut(self.4, NB))) }
+            let x = std::slice::from_raw_parts(self.3, D_IN);
+            match r {
+                0 => (*self.0).step(x, Some(std::slice::from_raw_parts_mut(self.4, 1))),
+                1 => (*self.1).step(x, Some(std::slice::from_raw_parts_mut(self.5, NB))),
+                _ => (*self.2).step(x, Some(std::slice::from_raw_parts_mut(self.6, NB))),
+            }
         }
     }
 }
@@ -223,13 +233,22 @@ impl Gate {
         let front = NetFront::new(&ts, "gate", leps)?;
         ensure!(front.same(&NetFront::new(&ts, "mask", leps)?), "門の網と重みの網の前段の窓と帯が違う");
         let inst_mask = cfg.get("inst_mask").and_then(|v| v.as_bool()).unwrap_or(false);
+        let cm = match cfg.get("cmask").filter(|c| !c.is_null()) {
+            Some(c) => {
+                ensure!(c["cond"].as_bool() == Some(false) && c["nb"].as_u64() == Some(NB as u64) && c["ch"].as_u64() == Some(CH as u64), "経路の推定器の cfg(条件なし・nb・ch)");
+                ensure!(front.same(&NetFront::new(&ts, "cmask", leps)?), "門の網と経路の推定器の前段の窓と帯が違う");
+                let d: Vec<usize> = c["dil"].as_array().context("cmask.dil")?.iter().map(|d| d.as_u64().map(|d| d as usize).context("dil")).collect::<Result<_>>()?;
+                Some(MaskNet::new(&ts, "cmask", D_IN, &d, eps)?)
+            }
+            None => None,
+        };
         Ok(Some(Self {
-            front, g: MaskNet::new(&ts, "gate", D_IN, &dils("gate_dil")?, eps)?, m: MaskNet::new(&ts, "mask", D_IN, &dils("mask_dil")?, eps)?, on: hy[0], off: hy[1], thr: num("thr")?, gamma: num("gamma")?, inst_mask,
-            raw: vec![0.0; NFFT], feat: vec![0.0; D_IN], zg: vec![0.0; 1], zm: vec![0.0; NB], w: vec![1.0; NB], open: false, mon: false, c_on: 0, c_off: 0, re: vec![0.0; NFFT], im: vec![0.0; NFFT], team: None,
+            front, g: MaskNet::new(&ts, "gate", D_IN, &dils("gate_dil")?, eps)?, m: MaskNet::new(&ts, "mask", D_IN, &dils("mask_dil")?, eps)?, cm, on: hy[0], off: hy[1], thr: num("thr")?, gamma: num("gamma")?, inst_mask,
+            raw: vec![0.0; NFFT], feat: vec![0.0; D_IN], zg: vec![0.0; 1], zm: vec![0.0; NB], zc: vec![0.0; NB], w: vec![1.0; NB], wc: vec![1.0; NB], wo: vec![1.0; NB], open: false, mon: false, c_on: 0, c_off: 0, re: vec![0.0; NFFT], im: vec![0.0; NFFT], team: None,
         }))
     }
 
-    /// 1 ブロック(HOP サンプル)→ 門が開いていれば重み m [NB](振幅)・閉じていれば None(未来の入力を見ない)。
+    /// 1 ブロック(HOP サンプル)→ 門が開いていれば重み m [NB](振幅)・閉じていれば None(未来の入力を見ない)。経路の推定器があれば全てのフレームで Some(門の重み × m_c か m_c)。
     pub fn step(&mut self, x: &[f32]) -> Option<&[f64]> {
         assert_eq!(x.len(), HOP, "ブロックは HOP サンプル");
         self.raw.copy_within(HOP.., 0);
@@ -237,7 +256,8 @@ impl Gate {
         prof!(GATE_FEAT, self.front.run(&self.raw, &mut self.feat, &mut self.re, &mut self.im));
         let both = self.team.is_some();
         if let Some(team) = &self.team {
-            let p = Pair(&mut self.g, &mut self.m, self.feat.as_ptr(), self.zg.as_mut_ptr(), self.zm.as_mut_ptr());
+            let pc = self.cm.as_mut().map_or(std::ptr::null_mut(), |c| c as *mut MaskNet);
+            let p = Nets(&mut self.g, &mut self.m, pc, self.feat.as_ptr(), self.zg.as_mut_ptr(), self.zm.as_mut_ptr(), self.zc.as_mut_ptr());
             prof!(GATE_NET, team.run(&|r| unsafe { p.run(r) }));
         } else {
             prof!(GATE_NET, self.g.step(&self.feat, Some(&mut self.zg)));
@@ -253,25 +273,49 @@ impl Gate {
         self.mon = mask_on;
         if !both {
             prof!(MASK_NET, self.m.step(&self.feat, if mask_on { Some(&mut self.zm) } else { None }));
+            if let Some(c) = self.cm.as_mut() {
+                prof!(MASK_NET, c.step(&self.feat, Some(&mut self.zc)));
+            }
+        }
+        let has_cm = self.cm.is_some();
+        if has_cm {
+            for (w, &z) in self.wc.iter_mut().zip(&self.zc) {
+                *w = sigmoid(z).sqrt();
+            }
         }
         if !mask_on {
-            return None;
+            return has_cm.then_some(self.wc.as_slice());
         }
         prof!(MASK_HEAD, for (w, &z) in self.w.iter_mut().zip(&self.zm) {
             let s = sigmoid(z).sqrt();
             *w = if self.gamma != 1.0 { s.powf(self.gamma) } else { s };
         });
+        if has_cm {
+            for ((o, &a), &b) in self.wo.iter_mut().zip(&self.w).zip(&self.wc) {
+                *o = a * b;
+            }
+            return Some(&self.wo);
+        }
         Some(&self.w)
     }
 
     /// 門の網と重みの網を 2 つのスレッドで並べる(重みの網の頭は門が閉じていても計算する・状態を持たないので出力は 1 bit 同じ)。
     pub fn enable_parallel(&mut self) {
-        self.team = Some(Team::new(2));
+        self.team = Some(Team::new(2 + usize::from(self.cm.is_some())));
     }
 
     /// 直前のブロックの step の戻り値(重みを掛けるフレームなら重み)。
     pub fn mask(&self) -> Option<&[f64]> {
-        self.mon.then_some(self.w.as_slice())
+        match (self.cm.is_some(), self.mon) {
+            (true, true) => Some(&self.wo),
+            (true, false) => Some(&self.wc),
+            (false, m) => m.then_some(self.w.as_slice()),
+        }
+    }
+
+    /// 経路の推定器の直前のブロックの重み m_c [NB](振幅・固定の窓の包絡の帯の通過の比に使う)。推定器が無ければ None。
+    pub fn cmask(&self) -> Option<&[f64]> {
+        self.cm.is_some().then_some(self.wc.as_slice())
     }
 
     /// 直前のブロックの門のロジット・開いているか。
@@ -365,6 +409,47 @@ mod tests {
             assert!(agree >= 0.995, "{name}: myin の高さの一致 {agree}");
             assert!(y_max < 1e-3, "{name}: y の差 {y_max}");
         }
+    }
+
+    /// 経路の推定器(段 P154 の前段の書き出し・training/export_snv_cmask.py)の網のロジットと、その重みの帯の通過の比を掛けた固定の窓の包絡の Python との一致。全てのフレームで重みを返す。
+    #[test]
+    #[cfg_attr(not(feature = "model-tests"), ignore = "モデルの試験(推論コードか書き出しを替えたときだけ): cargo test --release -p lightvc-core --features model-tests")]
+    fn parity_cmask_and_fixed_env_gain() {
+        use crate::p_fixenv::{FixEnv, D_ENV};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+        let (dir, mdir) = (root.join("snv_p154_gate_cm_export"), root.join("snv_p144_k3g16kv_f0_export"));
+        if !dir.join("fixture_cmask/shapes.json").exists() || !mdir.join("manifest.json").exists() {
+            eprintln!("skip: {} が無い(training/export_snv_cmask.py)", dir.display());
+            return;
+        }
+        let fx = dir.join("fixture_cmask");
+        let (x, zc_p, yc_p, yc0_p) = (rd(&fx.join("x.f32")), rd(&fx.join("zc.f32")), rd(&fx.join("yc.f32")), rd(&fx.join("yc0.f32")));
+        let t_n = x.len() / HOP;
+        assert_eq!(zc_p.len(), t_n * NB);
+        let mut gt = Gate::load(&dir).unwrap().unwrap();
+        let mut fe = FixEnv::load(&mdir).unwrap().fresh();
+        fe.enable_gain().unwrap();
+        let mut f0 = FixEnv::load(&mdir).unwrap().fresh();
+        let (mut zmax, mut zref, mut ymax, mut y0max, mut yref, mut none) = (0f32, 0f32, 0f32, 0f32, 0f32, 0usize);
+        for t in 0..t_n {
+            let blk = &x[t * HOP..(t + 1) * HOP];
+            none += usize::from(gt.step(blk).is_none());
+            for (a, b) in gt.zc.iter().zip(&zc_p[t * NB..(t + 1) * NB]) {
+                zmax = zmax.max((a - b).abs());
+                zref = zref.max(b.abs());
+            }
+            let e = fe.step_g(blk, gt.cmask());
+            let e0 = f0.step(blk);
+            for k in 0..D_ENV {
+                ymax = ymax.max((e[k] - yc_p[t * D_ENV + k]).abs());
+                y0max = y0max.max((e0[k] - yc0_p[t * D_ENV + k]).abs());
+                yref = yref.max(yc_p[t * D_ENV + k].abs());
+            }
+        }
+        eprintln!("経路の推定器: {t_n} フレーム・ロジットの相対の最大差 {:.2e}・帯の通過の比を掛けた yc の最大差 {ymax:.2e}(掛けない yc {y0max:.2e}・値の最大 {yref:.1})・重みの無いフレーム {none}", zmax / zref);
+        assert_eq!(none, 0, "経路の推定器があるのに重みを返さないフレーム");
+        assert!(zmax / zref < 2e-3, "経路の推定器のロジットの差");
+        assert!(y0max < 1e-3 && ymax < 1e-2, "固定の窓の包絡の差 {ymax} / {y0max}");
     }
 
     /// 音楽を足さない入力: 門は開かず、前段 v3 と 1 bit 同じ。

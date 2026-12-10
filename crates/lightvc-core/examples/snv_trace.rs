@@ -26,8 +26,8 @@ fn main() {
     let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
     let mut s = SnvStream::load(
         Path::new(&env("LVC_FRONT", "results/snv_p126_gate_export")),
-        Path::new(&env("LVC_K3G", "results/snv_p144_k3g16kv_f0_export")),
-        Path::new(&env("LVC_VOC", "results/snv_p123_s/export_20k")),
+        Path::new(&env("LVC_K3G", "results/snv_p176_k3g16kv_f0_export")),
+        Path::new(&env("LVC_VOC", "results/snv_p176_r240y/export_20k")),
     )
     .unwrap();
     s.enable_parallel(4);

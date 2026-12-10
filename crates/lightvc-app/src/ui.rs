@@ -435,7 +435,7 @@ fn file_name(p: &std::path::Path) -> String {
     p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
-/// 書き出しの場所を「親/名前」で示す(results/snv_p126_k3g16kv_export・snv_p123_s/export_20k・models/rvoc3hi)。
+/// 書き出しの場所を「親/名前」で示す(results/snv_p176_k3g16kv_f0_export・snv_p176_r240y/export_20k・models/rvoc3hi)。
 fn export_name(p: &std::path::Path) -> String {
     let mut it = p.components().rev().filter_map(|c| match c {
         std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
@@ -1241,12 +1241,12 @@ impl LightVcUi {
                 "Irodori-TTS-v4.1-Small (Aratako / MIT)、WORLD (M. Morise / modified BSD)、非音声音源 (MUSAN・FMA・FSD50K の CC0 / Public Domain / CC BY のみ・音声除去済み。個別帰属は同梱の ATTRIBUTION_SOURCES.md)",
             ))
             .child(row(
-                "変換モデル K3G-v4 (models/k3g)",
-                "Irodori-TTS-v4.1-Small (Aratako / MIT・VoiceDesign による架空の 564 話者、実在話者の参照なし。台詞出典の非公開データセットは非同梱)",
+                "変換モデル C5F-K64 (models/k3g)",
+                "Irodori-TTS-v4.1-Small (Aratako / MIT・VoiceDesign による架空の 564 話者、実在話者の参照なし。台詞出典の非公開データセットは非同梱)。同梱の因果ピッチ・有声追跡器 snv_p133_t5 も同架空音声と非音声音源の混合 (Harvest 教師) で学習",
             ))
             .child(row(
-                "出力部 snv_p123_s (models/rvoc3hi)",
-                "Irodori-TTS-v4.1-Small (Aratako / MIT・上記架空 564 話者) による追い学習。基盤重みは非公開の音声データセット (非同梱) および同音声を参照とした Irodori-TTS-600M-v3-VoiceDesign (Aratako / MIT)",
+                "出力部 snv_p176_r240y (models/rvoc3hi)",
+                "Irodori-TTS-v4.1-Small (Aratako / MIT・上記架空 564 話者) と変換網出力条件による追い学習 (rvoc3hi → snv_p123_s → r240 → r240y)。基盤重みは非公開の音声データセット (非同梱) および同音声を参照とした Irodori-TTS-600M-v3-VoiceDesign (Aratako / MIT)",
             ))
             .child(row(
                 "同梱のボイスプリセット (voices/)",
