@@ -1,0 +1,17 @@
+# 2026-12-08T02:23:40Z 段 P157 の煙と評価の配線の確かめ(当日中に削除・走行中のジョブなしを ps で確認)
+results/snv_p157a_c_smoke
+results/snv_p157a_c_smoke.log
+results/snv_p157a_zero_smoke
+# 2026-12-08T02:56:16Z 段 P157 の 1 回目の起動(02:23Z)を 2000 歩で止めた(組 a の発散・枝の学習率)。歩 2000 の重みは使わない(ログは results/snv_p157/launch1/ に残す)・走行中のジョブなしを ps で確認
+results/snv_p157a_c
+results/snv_p157b_c
+results/snv_p157e_c
+- 2026-12-08T07:53:49Z 段 P159 の煙(当日削除): results/diag_p159_sn_smoke/(200 歩・脇の道の動作確認)・results/diag_p159_sn_smoke.train.log・評価の煙の results/snv_p159/eval.json(2 声・a と kn)
+2026-12-08T11:05:23Z 段 P161 の煙の走行(当日中に削除): results/diag_p161_j_smoke/(200 歩の重み・split)・results/diag_p161_j_smoke.train.log・results/snv_p161/eval_smoke.json・results/snv_p161/eval_smoke.log。単体の確かめ(M = 0 で組 a と 1 bit 同じ・初めの検証の L1 が snv_p154a_k の floors と一致)と評価の 2 声の通しだけに使った
+2026-12-08T12:22:50Z results/snv_p162_smoke.json（段 P162 の評価の 2 声の煙・+jk: の落としが効く事と j が段 P161 の値と 1 bit 同じ事を確かめた）
+2026-12-08T12:52:28Z results/diag_p163_smoke/（4 項の合わせ読みの煙 200 歩・本番の入口で単体の確かめ ok・評価の 1 声の経路）・results/diag_p163_smoke_x/（煙の代わりの見方 = 組 b の CPC への記号のリンク 3 つ）
+2026-12-08T14:50:31Z results/snv_p164_smoke.json（段 P164 の合わせ読みの平均の評価の煙・NV=1）
+2026-12-08T15:05:34Z results/diag_p165_smoke_cpc・results/diag_p165_smoke_j・results/snv_p165_smoke.json・results/snv_p165_smoke_ff.json（段 P165 の升の見方の配線の煙・200 歩・NV=1・ff216 js=3）
+2026-12-08T16:22:01Z results/diag_p167_smoke_je/・results/diag_p167_smoke_je.log・results/snv_p167_smoke.json・results/snv_p167_smoke_e.json（主が固定の窓の合わせ読み je の配線の煙・200 歩・NV=1・単独の組 e の 1 声の参照）
+2026-12-08T19:11:22Z  smoke (段 P168 の配線の確かめ・当日に削除): diag_p168_smoke_jef/ diag_p168_smoke_jef.log snv_p168_smoke.json snv_p168_smoke.log
+2026-12-08T21:23:33Z 段 P169 の煙(--freeze_c 200 歩・回路が init と 1 bit 同じことを確かめた): results/diag_p169_smoke_fz/ results/diag_p169_smoke_fz.log results/snv_p169/prereg_smoke.yaml

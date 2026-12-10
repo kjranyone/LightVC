@@ -11,10 +11,11 @@ test の warp=α = 操作者の源と登録の包絡を先に一律の伸縮 α 
 系の名前に +vtl(例 snv_i10_c_pr+vtl)= paper_snv §5 M17: 操作者の登録だけで声道の長さの伸縮 α を当てはめる(格子 0.7〜1.45・推論の E の内容の出力の有声の平均を、登録の高さの中央値で決めた性の学習の声の分布で z にしたノルムを最小に・母集団は results/<名>/vtl_pop.npz)。源と E の構造に同じ α・目標の参照はそのまま。
 保存に e_play = wst があれば(paper_snv §5 M28)、推論の E は snv_encw.EncW(登録の統計で白くした演奏 → 軌跡)。
 保存に e_lift があれば(paper_snv §5 M19)、推論の E が読む全ての入力(源・操作者の登録・目標の参照の鍵)の包絡の c_K〜c24 を保存の lift_mean に置き換える(C が読む包絡は元のまま)。
-描画器の界面(段 P95 step e・既定): 描画器に渡す包絡の 25 行に、描画器の学習の界面どおり因果の 3 点の平滑(重み = 描画器の ckpt の env_smooth・snv_p0_front.causal_smooth と同じ・smooth_env)を掛ける(模型に渡す値は変えない・Rust の SnvStream と同じ計算)。環境変数 SNV_ESM=0 = 掛けない(段 P1〜P94 の測りの再現)。
+描画器の界面(段 P95 step e・既定): 描画器に渡す包絡の 25 行に、描画器の学習の界面どおり因果の 3 点の平滑(重み = 描画器の ckpt の env_smooth・snv_p0_front.causal_smooth と同じ・smooth_env)を掛ける(模型に渡す値は変えない・Rust の SnvStream と同じ計算)。環境変数 SNV_ESM=0 = 掛けない(段 P1〜P94 の測りの再現)。SNV_F0SYNC=1(段 P177)= 描画器の ckpt が sync_f0 のとき、描画器へ渡す高さ・有声・周期性をフレーム 1 つ遅らせて学習の時刻規約(平滑の重心 t−1)に揃える(既定は切)。
 環境変数 SNV_F0G=1(段 P95 step c3)= 描画器に渡す高さと有声だけを高さの番(snv_f0_guard.clean・med = 操作者の登録の f0 の中央値)で整える(模型に渡す値は変えない・Rust の f0_guard と同じ計算)。
 環境変数 SNV_KV16=1(段 P94 step c)= p3 の型の系の、目標の構造の注意の鍵と値を f16 に丸める(Rust の f16 の表の経路と同じ値)。
 環境変数 SNV_WF16=1(段 P94)= p3 の型の系の、回路と CPC のフレームごとに読む重みを f16 に丸める(half_weights・Rust の f16 の重みの経路と同じ値)。
+系の名前に +cm:<tag>[@ck](+hp: の前・+mask: の後・paper_snv 命題 6d・段 P153 step b)= 前段 D に渡す操作者の波形(源と登録)に、録音の経路の升の選びの推定器(train_snv_p153_mask・条件なしの網)の重みを前段の升の上で掛ける(snv_cmask・包絡 y と周期性は門の重みと掛け合わせ、固定の窓の包絡 yc と c0_20 は帯の通過の比・高さと有声と門は元の波形)。
 系の名前に +hp:<Hz>(+cs: の前・+mask: の後・paper_snv 段 P88)= 前段 D に渡す操作者の波形(源と登録)に、因果の 2 次の Butterworth の高域通過を掛ける(前段つきの系だけ)。
 系の名前に +cs:<a>(+aw: の前・paper_snv 段 P85 step d)= 符号に渡す入力の包絡(源と操作者の登録・c0〜c24)を因果の 1 次の平均 y[t] = a y[t−1] + (1 − a) y[t] でならす。錨・描画・目標の構造は変えない。
 系の名前に +aw:<α>(+tf:・+fb: の前・paper_snv 段 P76)= 符号に渡す入力の包絡(源と操作者の登録)の周波数軸を固定の α 倍にする(warp_utt・25 次の固定の線形)。錨と描画の高さは変えない。
@@ -169,6 +170,17 @@ class System:
         self.cs = float(cs) if cs else 0.0
         tag0, _, hp = tag0.partition("+hp:")
         self.hp = float(hp) if hp else 0.0
+        tag0, _, jk = tag0.partition("+jk:")
+        tag0, _, cm = tag0.partition("+cm:")
+        self.cm = None
+        if cm:
+            import snv_cmask as CM
+            import train_snv_p153_mask as PM
+            cname, _, cck = cm.partition("@")
+            self.cm = PM.load_net(ROOT / "results" / cname / f"{cck or 'last'}.pt", DEV)
+            assert not self.cm.use_cond, "+cm: は条件なしの網だけ(場の要約 ĉ を前段の発話ごとの計算に渡す道が無い)"
+            self.CM, self.PM = CM, PM
+            CM.install()
         base, _, extra = tag0.partition("+")
         self.tcache: dict = {}
         self.fb = [q for q in fb.split(",") if q]
@@ -226,8 +238,20 @@ class System:
             self.lmean = torch.tensor(st["lift_mean"], dtype=torch.float32, device=DEV) if self.lift else None
         elif self.p3:
             import train_snv_p3 as P3
-            self.Pl = P3.make_play(ROOT / st["cpc"], st.get("play", "c"), ROOT / st["pca"] if st.get("pca") else None, st.get("lags"), st.get("shrink"), ROOT / st["cb"] if st.get("cb") else None, bool(st.get("xc0"))).to(DEV).eval()
-            self.Pl.proj.load_state_dict(st["proj"])
+            if "joint" in st:
+                import snv_p161_joint as JN
+                self.Pl = JN.JointPlay(JN.cks_of(st), tuple(st["lags"]), float(st["shrink"])).to(DEV).eval()
+                self.Pl.load_heads(st)
+                self.envc, self.cy = True, JN.stack_y
+                if jk:
+                    assert len(jk) == self.Pl.n and set(jk) <= {"0", "1"} and jk[0] == "1", (jk, self.Pl.n)
+                    self.Pl.keep = torch.tensor([[float(c) for c in jk]], device=DEV)
+            else:
+                assert not jk, "+jk: は合わせ読みの回路だけ"
+                self.Pl = P3.make_play(ROOT / st["cpc"], st.get("play", "c"), ROOT / st["pca"] if st.get("pca") else None, st.get("lags"), st.get("shrink"), ROOT / st["cb"] if st.get("cb") else None, bool(st.get("xc0"))).to(DEV).eval()
+                self.Pl.proj.load_state_dict(st["proj"])
+            self.nb = self.Pl.nbx // 2 if "joint" in st else int(getattr(self.Pl.cpc, "nb", 0))
+            assert not self.nb or not (self.tf or "side" in st or self.aw or self.cs), "升の枝の符号器は製品の経路だけ(tf・side・aw・cs なし)"
             self.side = None
             if "side" in st:
                 import snv_p135_side as SIDE
@@ -238,6 +262,10 @@ class System:
                 self.mcache: dict = {}
             if os.environ.get("SNV_WF16"):
                 half_weights(self.C, self.Pl.cpc)
+                if "joint" in st:
+                    half_weights(self.C, self.Pl.Pb.cpc), half_weights(self.C, self.Pl.Pe.cpc)
+                    for P in self.Pl.Px:
+                        half_weights(self.C, P.cpc)
             if self.tf:
                 for q in list(self.C.parameters()) + list(self.Pl.parameters()):
                     q.requires_grad_(False)
@@ -268,12 +296,46 @@ class System:
             if self.hp:
                 from scipy.signal import butter, sosfilt
                 x = sosfilt(butter(2, self.hp, "highpass", fs=SR, output="sos"), x).astype(np.float32)
-            f = self.SEP.features_with_mask(x, torch.ones(self.SEP.P.n_frames(len(x)), self.SEP.NB, dtype=torch.float64)) if self.sep == "rewav" else self.SEP.features(self.sep, x, DEV)
-            if self.envc:
-                n = f["y"].shape[1]
-                f = f | {"yc": np.concatenate([T.to_y(P0.fixed_env(x, n), np.zeros((4, n), np.float32), np.ones(n, np.float32))[:25], f["y"][25:]], 0).astype(np.float32)}
+            if self.cm is not None:
+                assert self.sep != "rewav", "+cm: は前段の門の重みの系だけ"
+                with self.CM.active(self.PM.predict(self.cm, x, np.zeros(self.PM.NC, np.float32), DEV)):
+                    f = self.SEP.features(self.sep, x, DEV)
+                    if self.envc:
+                        n = f["y"].shape[1]
+                        f = f | {"yc": np.concatenate([T.to_y(P0.fixed_env(x, n), np.zeros((4, n), np.float32), np.ones(n, np.float32))[:25], f["y"][25:]], 0).astype(np.float32)}
+            else:
+                f = self.SEP.features_with_mask(x, torch.ones(self.SEP.P.n_frames(len(x)), self.SEP.NB, dtype=torch.float64)) if self.sep == "rewav" else self.SEP.features(self.sep, x, DEV)
+                if self.envc:
+                    n = f["y"].shape[1]
+                    f = f | {"yc": np.concatenate([T.to_y(P0.fixed_env(x, n), np.zeros((4, n), np.float32), np.ones(n, np.float32))[:25], f["y"][25:]], 0).astype(np.float32)}
+            if getattr(self, "nb", 0):
+                f = f | {"yb": self.yb_of({"wav": x})}
+                assert f["yb"].shape[1] == f["y"].shape[1], ("升の特徴と前段のフレームの数", f["yb"].shape, f["y"].shape)
             self.pcache[id(u)] = (u, f)
         return self.pcache[id(u)][1]
+
+    def yb_of(self, u: dict) -> np.ndarray:
+        """段 P157: 符号器の升の枝の入力 = 門と同じ SEP.Front(snv_p157_bins.front)。発話の辞書に yb として持つ(前段を通した辞書は prep が作る)。"""
+        if "yb" not in u:
+            import snv_p157_bins as BF
+            x = u.get("wav")
+            if x is None:
+                assert "wav_path" in u, "升の特徴は波形が要る(発話の辞書に wav か wav_path)"
+                import librosa
+                x = librosa.load(u["wav_path"], sr=SR, mono=True)[0]
+            x = np.asarray(x, np.float32)
+            u["yb"] = BF.front(x[: P0.n_frames(len(x)) * P0.H], DEV)
+        return u["yb"]
+
+    def floor(self, us: list[dict]) -> np.ndarray:
+        import snv_p157_bins as BF
+        return np.mean([BF.floor_of(self.yb_of(u)) for u in us], 0).astype(np.float32)
+
+    def bx(self, c: dict, u: dict, fl: np.ndarray) -> dict:
+        yb = self.yb_of(u)
+        n = c["y"].shape[1]
+        assert yb.shape[1] == n, ("升の特徴と符号の入力のフレームの数", yb.shape, n)
+        return c | {"y": np.concatenate([c["y"], yb, np.repeat(fl[:, None], n, 1)], 0).astype(np.float32)}
 
     def fit(self, utts: list[dict]) -> torch.Tensor:
         tt = lambda u, k: torch.from_numpy(u[k]).to(DEV)
@@ -324,7 +386,8 @@ class System:
                 self.scache[key] = self.Es.structure(self.ex(ry, rv), rm)
             elif self.p3:
                 assert not self.envc or all("yc" in u for u in utts), "固定の窓の包絡が無い登録の発話が在る"
-                ry, rv, rm, _ = struct_inputs([self.warp(self.cy(u)) for u in utts])
+                fl = self.floor(utts) if self.nb else None
+                ry, rv, rm, _ = struct_inputs([self.bx(self.warp(self.cy(u)), u, fl) if self.nb else self.warp(self.cy(u)) for u in utts])
                 self.scache[key] = self.Pl.mean_of(ry, rv, rm)
             else:
                 self.scache[key] = mu_of(utts)
@@ -343,7 +406,8 @@ class System:
                 self.cache[key] = self.C.structure(ry, self.Es(rx, self.Es.structure(rx, rm))[0], rm)
             elif self.p3:
                 assert not self.envc or all("yc" in u for u in refs), f"固定の窓の包絡が無い参照が在る({key})"
-                ryc = struct_inputs([self.cy(u) for u in refs])[0]
+                flr = self.floor(refs) if self.nb else None
+                ryc = struct_inputs([self.bx(self.cy(u), u, flr) if self.nb else self.cy(u) for u in refs])[0]
                 ra = self.Pl(ryc, rv, self.Pl.mean_of(ryc, rv, rm))
                 if getattr(self, "side", None) is not None:
                     mt = self.SIDE.mean_env(ry, rv, rm)
@@ -454,8 +518,14 @@ class System:
 
     @torch.no_grad()
     def fallback(self, kind: str, src: dict, y: torch.Tensor, v: torch.Tensor, pl: torch.Tensor, yo: torch.Tensor, stat: list[dict], S: dict) -> torch.Tensor:
-        """paper_snv §5 M43(系 2t): 門が開いたフレーム(swapall は全てのフレーム)で、内容を源の包絡から通す。src は前段を通した発話の辞書(gate = フレームごとの門)。swapp<成分><β> = 全てのフレームで残りの 1 つの成分だけ(§5 M46・resid_part)。rep<成分> = 出力の 1 つの成分を錨の同じ成分に差し替える診断(段 P65 step b・p = 周期性)。c0lo / c0hi = c0s の片側(回路の c0 との min / max・段 P67 step a2)。c0s = 出力の強さを、登録の統計で標準化した源の強さ e(t) を目標の参照の平均と標準偏差に戻したものにする(§5 M48)。c0j<τ> = c0s を、回路の c0 との差が目標の標準偏差の τ 倍以下のフレームだけに当てる(それより上は回路の c0 のまま・段 P77)。c0g<θ> = c0s を、門の確率(持続の条件と閾の前の値)が θ 未満のフレームだけに当てる(段 P77 step a″)。"""
+        """paper_snv §5 M43(系 2t): 門が開いたフレーム(swapall は全てのフレーム)で、内容を源の包絡から通す。src は前段を通した発話の辞書(gate = フレームごとの門)。swapp<成分><β> = 全てのフレームで残りの 1 つの成分だけ(§5 M46・resid_part)。rep<成分> = 出力の 1 つの成分を錨の同じ成分に差し替える診断(段 P65 step b・p = 周期性)。c0lo / c0hi = c0s の片側(回路の c0 との min / max・段 P67 step a2)。c0s = 出力の強さを、登録の統計で標準化した源の強さ e(t) を目標の参照の平均と標準偏差に戻したものにする(§5 M48)。c0j<τ> = c0s を、回路の c0 との差が目標の標準偏差の τ 倍以下のフレームだけに当てる(それより上は回路の c0 のまま・段 P77)。c0g<θ> = c0s を、門の確率(持続の条件と閾の前の値)が θ 未満のフレームだけに当てる(段 P77 step a″)。anchi = anch の錨へ切り替える門を、持続の門 op から op ∪ (門の確率 ≥ 瞬時のマスクの閾) にする(瞬時の錨・段 P148 step a2・環境変数 SNV_ANCH_INST=1 は全ての anch に同じ事をする)。anchu = anchi の瞬時の分を源の無声のフレーム(v ≤ 0.5)に限る(段 P148 step b)。anchm / anchmu = 部品では anch と同じ。Ens の平均の後で、持続の門が閉じて p ≥ 閾のフレーム(anchmu は更に無声)のうち錨の c0 が平均の出力の c0 より小さいフレームだけ錨に替える(静かな方・段 P148 step b2)。"""
         g = torch.from_numpy(src["gate"])[None, None].to(DEV) if "gate" in src else torch.zeros_like(v)[:, None]
+        if (os.environ.get("SNV_ANCH_INST") == "1" or kind in ("anchi", "anchu")) and "gate_p" in src and self.sep is not None:
+            ithr = float(os.environ.get("SNV_GATE_ITHR") or getattr(self.sep, "inst_thr", None) or self.sep.thr)
+            gi = torch.from_numpy(src["gate_p"])[None, None].to(DEV) >= ithr
+            if kind == "anchu":
+                gi = gi & (v[:, None] <= 0.5)
+            g = torch.maximum(g, gi.to(g.dtype))
         if kind.startswith("swap"):
             al = kind.startswith("swapall")
             lf0 = torch.from_numpy(src["lf"])[None].to(DEV)
@@ -541,7 +611,10 @@ class System:
         lf = torch.from_numpy(src["lf"])[None].to(DEV) + k * T.LN2_12 * v
         lfc = lf if dlf_c is None else (torch.from_numpy(src["lf"])[None].to(DEV) + dlf_c) * v
         assert not self.envc or "yc" in src, "固定の窓の包絡が無い源"
-        pl = self.play(torch.from_numpy(self.warp(self.cy(src))["y"])[None].to(DEV) if self.aw or self.cs or self.envc else y, v, self.op_stat(stat))
+        if getattr(self, "nb", 0):
+            pl = self.play(torch.from_numpy(self.bx(self.warp(self.cy(src)), src, self.floor([self.prep(u) for u in stat]))["y"])[None].to(DEV), v, self.op_stat(stat))
+        else:
+            pl = self.play(torch.from_numpy(self.warp(self.cy(src))["y"])[None].to(DEV) if self.aw or self.cs or self.envc else y, v, self.op_stat(stat))
         if self.tf:
             Tm, b, self.tf_log = self.tf_fit(src, stat, S, k * T.LN2_12 if dlf_c is None else dlf_c)
             pl = self.tf_play(self.Pl.feat(y, v, self.op_stat(stat)), (Tm, b))
@@ -586,6 +659,18 @@ class System:
                 f0s = FG.unhold(f0s, src["ap"][: len(f0s)])
             vs = (f0s > 0).astype(np.float32)
             lfs = np.where(f0s > 0, np.log(np.maximum(f0s, 1.0) / 200.0), 0.0).astype(np.float32)
+        if getattr(self.gen, "half", False):
+            q = np.concatenate([f0s[:1], f0s[:-1]])
+            both = (q > 0) & (f0s > 0)
+            f0s = np.where(both, np.sqrt(np.maximum(q, 1e-6) * np.maximum(f0s, 1e-6)), np.where(f0s > 0, f0s, q)).astype(np.float32)
+            vs = (f0s > 0).astype(np.float32)
+            lfs = np.where(f0s > 0, np.log(np.maximum(f0s, 1.0) / 200.0), 0.0).astype(np.float32)
+            pr = yo[:, 25:29]
+            yo = torch.cat([yo[:, :25], 0.5 * (torch.cat([pr[..., :1], pr[..., :-1]], -1) + pr), yo[:, 29:]], 1)
+        if getattr(self.gen, "sync_f0", False) and os.environ.get("SNV_F0SYNC") == "1":
+            d1 = lambda a: np.concatenate([a[..., :1], a[..., :-1]], -1)
+            f0s, vs, lfs = d1(f0s), d1(vs), d1(lfs)
+            yo = torch.cat([yo[:, :25], torch.cat([yo[:, 25:29, :1], yo[:, 25:29, :-1]], -1), yo[:, 29:]], 1)
         v = torch.from_numpy(vs)[None].to(DEV)
         lf = torch.from_numpy(lfs)[None].to(DEV) + k * T.LN2_12 * v
         if os.environ.get("SNV_C0X"):
@@ -689,6 +774,20 @@ class Ens:
     @torch.no_grad()
     def convert(self, src: dict, stat: list[dict], S: list, k: int, with_y: bool = False, dlf_c: float | None = None):
         yo = sum(p.convert(src, stat, s, k, with_y=True, dlf_c=dlf_c, draw=False)[1][:, :29] for p, s in zip(self.parts, S)) / len(self.parts)
+        mk = [q for q in self.parts[0].fb if q in ("anchm", "anchmu")]
+        if mk and self.parts[0].sep is not None:
+            p0 = self.parts[0]
+            f = p0.prep(src)
+            ithr = float(os.environ.get("SNV_GATE_ITHR") or getattr(p0.sep, "inst_thr", None) or p0.sep.thr)
+            yw = p0.anchor(f, stat, S[0])
+            t = lambda a: torch.from_numpy(np.asarray(a))[None, None].to(DEV)
+            gi = (t(f["gate_p"]) >= ithr) & (t(f["gate"]) <= 0.5) & (yw[:, :1] < yo[:, :1])
+            if mk[0] == "anchmu":
+                gi = gi & (t(f["v"]) <= 0.5)
+            yo = torch.where(gi, yw, yo)
+            if os.environ.get("SNV_SWLOG"):
+                with open(ROOT / os.environ["SNV_SWLOG"], "a") as fo:
+                    fo.write(json.dumps({"src": Path(str(src.get("wav_path", ""))).stem, "k": k, "T": int(gi.shape[-1]), "sw": int(gi.sum()), "sw_v": int((gi & (t(f["v"]) > 0.5)).sum()), "cand": int(((t(f["gate_p"]) >= ithr) & (t(f["gate"]) <= 0.5)).sum())}) + "\n")
         if os.environ.get("SNV_YGV") and getattr(S, "m", None) is not None:
             yo = gv_post(yo, S.m, np.load(ROOT / os.environ["SNV_YGV"]).astype(np.float64))
         if os.environ.get("SNV_YPF"):
@@ -728,6 +827,9 @@ def _smooth_env(gen: torch.nn.Module, env: torch.Tensor) -> torch.Tensor:
         k = [float(v) for v in os.environ["SNV_EK"].split(",")]
         q, n = torch.nn.functional.pad(env, (3, 0), mode="replicate"), env.shape[-1]
         return sum(k[j] * q[..., 3 - j : 3 - j + n] for j in range(4))
+    if getattr(gen, "half", False):
+        q = torch.nn.functional.pad(env, (1, 0), mode="replicate")
+        return 0.5 * (q[..., :-1] + q[..., 1:])
     if w <= 0 or os.environ.get("SNV_ESM") == "0":
         return env
     q = torch.nn.functional.pad(env, (2, 0), mode="replicate")
@@ -741,6 +843,8 @@ def load_gen() -> torch.nn.Module:
     g.load_state_dict(st["ema"])
     g.env_smooth = float(st.get("env_smooth", 0.0))
     g.delay = int(st.get("delay", N.DELAY))
+    g.sync_f0 = bool(st.get("sync_f0", False))
+    g.half = bool(st.get("half", False))
     g.fast, g.ylag = int(st.get("fast", 0)), int(st.get("ylag", 0))
     g.msub = int(st.get("msub", 0))
     g.pdrop = float(st.get("pdrop", 0.0))

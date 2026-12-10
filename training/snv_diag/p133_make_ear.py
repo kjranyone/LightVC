@@ -46,6 +46,9 @@ NV_KIND = ("moan", "scream")
 NV_TG = "ef032"
 SYS = {a: "ens:" + "|".join(f"snv_{t}{q}_c+mask:snv_p126_gate_i80+fb:anch" for q in "abe") for a, t in (("product", "p125"), ("cand", "p133"), ("x", "p125"), ("cand4", "p133"), ("cand5", "p133"), ("candf", "p133"), ("cand5f", "p133"), ("r5", "p138"), ("r5f", "p138"), ("cand5fm", "p133"), ("cand5fc", "p133"), ("cand6", "p133"), ("cand6f", "p133"))}
 SYS["c5fk64"] = "ens:" + "|".join(f"snv_p144{q}_c+mask:snv_p126_gate_i80+fb:anch" for q in "abe")
+SYS["c5fk128"] = "ens:" + "|".join(f"snv_p145{q}_c+mask:snv_p126_gate_i80+fb:anch" for q in "abe")
+SYS["c5fk64b2"] = "ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80+fb:anch" for t in ('snv_p144a_c', 'snv_p150b_c', 'snv_p144e_c'))
+SYS["c5fk128b2"] = "ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80+fb:anch" for t in ('snv_p145a_c', 'snv_p150b128_c', 'snv_p145e_c'))
 SYS["c5fab"] = "ens:" + "|".join(f"snv_p133{q}_c+mask:snv_p126_gate_i80+fb:anch" for q in "ab")
 
 

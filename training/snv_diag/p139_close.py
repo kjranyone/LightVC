@@ -54,6 +54,14 @@ def main() -> None:
             d = np.array(pair[a2]) - np.array(pair[ref])
             bs = np.array([d[gp.integers(0, len(d), len(d))].mean() for _ in range(4000)])
             out[f"paired_{a2}_minus_{ref}"] = {"diff": round(float(d.mean()), 4), "se": round(float(bs.std()), 4), "ci": [round(float(np.quantile(bs, q)), 4) for q in (0.025, 0.975)], "voices_better": int((d < 0).sum())}
+    gq = np.random.default_rng(2)
+    for ab in filter(None, os.environ.get("P139_PAIRS", "").split(",")):
+        a2, r2 = ab.split(":")
+        if a2 in pair and r2 in pair:
+            d = np.array(pair[a2]) - np.array(pair[r2])
+            bq = np.array([d[gq.integers(0, len(d), len(d))].mean() for _ in range(4000)])
+            out[f"paired_{a2}_minus_{r2}"] = {"diff": round(float(d.mean()), 4), "se": round(float(bq.std()), 4), "ci": [round(float(np.quantile(bq, q)), 4) for q in (0.025, 0.975)], "voices_better": int((d < 0).sum())}
+    out["pair_by_voice"] = {a: [round(q, 5) for q in pair[a]] for a in pair}
     val: dict = {a: [] for a in test}
     bs: dict = {a: [] for a in test}
     for l in LY:

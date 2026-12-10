@@ -15,7 +15,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 O = ROOT / "results/snv_p133"
-CIRC = {"product": "p125", "x": "p125", "xh": "p125", "cand": "p133", "candf": "p133", "cand5": "p133", "cand5f": "p133", "r5f": "p138", "c5fab": "p133", "c5fk64": "p144"}
+CIRC = {"product": "p125", "x": "p125", "xh": "p125", "cand": "p133", "candf": "p133", "cand5": "p133", "cand5f": "p133", "r5f": "p138", "c5fab": "p133", "c5fk64": "p144", "c5fk128": "p145", "c5fk64i": "p144", "c5fk64u": "p144", "c5fk64m": "p144", "c5fk64mu": "p144", "c5fk128mu": "p145", "c5fk64b2": "p144", "c5fk128b2": "p145", "c5fk64cm": "p144", "c5fk154cm": "p154"}
+TAGS = {"c5fk64b2": ("snv_p144a_c", "snv_p150b_c", "snv_p144e_c"), "c5fk128b2": ("snv_p145a_c", "snv_p150b128_c", "snv_p145e_c"), "c5fk154cm": ("snv_p154a_c", "snv_p154b_c", "snv_p154e_c")}
+CMX = {"c5fk64cm": "+cm:snv_p153_u", "c5fk154cm": "+cm:snv_p153_u"}
+FB = {"c5fk64i": "anchi", "c5fk64u": "anchu", "c5fk64m": "anchm", "c5fk64mu": "anchmu", "c5fk128mu": "anchmu"}
 KS = (0, 7)
 MS = ("hit", "ct", "cl", "margin")
 SFX = {"devA": "", "devB": "devB_"}
@@ -33,10 +36,10 @@ def run(arm: str, split: str, n: int) -> None:
     from snv_n0_measure import trim
     from speechbrain.inference.speaker import EncoderClassifier
 
-    assert (arm != "product") == bool(os.environ.get("SNV_F0V5")) and (arm in ("candf", "cand5f", "r5f", "c5fab", "c5fk64")) == bool(os.environ.get("SNV_F0V5_VETO")), "腕と前段の環境変数が合わない"
+    assert (arm != "product") == bool(os.environ.get("SNV_F0V5")) and (arm in ("candf", "cand5f", "r5f", "c5fab", "c5fk64", "c5fk128", "c5fk64i", "c5fk64u", "c5fk64m", "c5fk64mu", "c5fk128mu", "c5fk64b2", "c5fk128b2", "c5fk64cm", "c5fk154cm")) == bool(os.environ.get("SNV_F0V5_VETO")), "腕と前段の環境変数が合わない"
     DEV = EV.DEV
     gen = EV.load_gen()
-    s = EV.System("ens:" + "|".join(f"snv_{CIRC[arm]}{q}_c+mask:snv_p126_gate_i80+fb:anch" for q in os.environ.get("P133_MEMBERS", "abe")), gen)
+    s = EV.System("ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80{CMX.get(arm, '')}+fb:{FB.get(arm, 'anch')}" for t in TAGS[arm]) if arm in TAGS else "ens:" + "|".join(f"snv_{CIRC[arm]}{q}_c+mask:snv_p126_gate_i80{CMX.get(arm, '')}+fb:{FB.get(arm, 'anch')}" for q in os.environ.get("P133_MEMBERS", "abe")), gen)
     ec = EncoderClassifier.from_hparams(source="speechbrain/spkrec-ecapa-voxceleb", savedir=str(ROOT / "training/hf_models/spkrec-ecapa"), run_opts={"device": DEV})
     Tz = np.load(ROOT / "data/snv_e1_feat/ecapa_lda_T.npz")
 
@@ -100,7 +103,7 @@ def summ(split: str) -> None:
     for a, r in R.items():
         out["level"][a] = {f"k{ks}": {m: round(float(np.mean([r[k][m] for k in keys if k[2] == ks])), 4) for m in MS + ("vfrac",)} for ks in KS}
         out["top"][a] = {f"k{ks}": dict(sorted({t: sum(1 for k in keys if k[2] == ks and r[k]["top"] == t) for t in {r[k]["top"] for k in keys}}.items(), key=lambda q: -q[1])[:6]) for ks in KS}
-    for a, b in (("x", "product"), ("cand", "product"), ("xh", "x"), ("xh", "product"), ("candf", "product"), ("candf", "cand"), ("cand5", "product"), ("cand5", "cand"), ("cand5", "candf"), ("cand5f", "product"), ("cand5f", "candf"), ("cand5f", "cand5"), ("r5f", "product"), ("r5f", "cand5f"), ("c5fab", "cand5f"), ("c5fab", "product"), ("c5fk64", "cand5f"), ("c5fk64", "product")):
+    for a, b in (("x", "product"), ("cand", "product"), ("xh", "x"), ("xh", "product"), ("candf", "product"), ("candf", "cand"), ("cand5", "product"), ("cand5", "cand"), ("cand5", "candf"), ("cand5f", "product"), ("cand5f", "candf"), ("cand5f", "cand5"), ("r5f", "product"), ("r5f", "cand5f"), ("c5fab", "cand5f"), ("c5fab", "product"), ("c5fk64", "cand5f"), ("c5fk64", "product"), ("c5fk128", "c5fk64"), ("c5fk128", "product"), ("c5fk64i", "c5fk64"), ("c5fk64u", "c5fk64"), ("c5fk64m", "c5fk64"), ("c5fk64mu", "c5fk64"), ("c5fk128mu", "c5fk128"), ("c5fk64b2", "c5fk64"), ("c5fk128b2", "c5fk128"), ("c5fk64cm", "c5fk64"), ("c5fk154cm", "c5fk64")):
         if a in R and b in R:
             for sel, kk in (("k0_k7", KS), ("k0", (0,)), ("k7", (7,))):
                 out["pairs"][f"{a}-{b}_{sel}"] = {m: boot(np.array([np.mean([R[a][k][m] - R[b][k][m] for k in keys if R["product"][k]["spk"] == q and k[2] in kk]) for q in spk])) for m in MS}

@@ -1,0 +1,3 @@
+# 2026-12-05T05:55:17Z 段 P145 の煙テスト(動作確認のみ・当日中に削除)
+results/snv_p145a_smoke/
+results/snv_p145a_smoke.train.log

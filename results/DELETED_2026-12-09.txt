@@ -1,0 +1,12 @@
+# 2026-12-09T01:10:32Z 段 P170 step b の煙(--xz の動作確認・200 歩)
+results/diag_p170_smoke_xz/
+results/diag_p170_smoke_xz.log
+2026-12-09T04:06:04Z 段 P170 step c の 6 本並走が GPU の記憶の不足で全て 0 歩で落ちた(NVML の不一致で OOM が INTERNAL ASSERT として出る)。中身は split.json だけ。2 波に組み直して同じ名前で起動し直すので消す:
+  results/diag_p170_{jf,jbf,jef}_xz03/ (split.json)・results/diag_p170_{jf,jbf,jef}_xz01/ (split.json)・各 .train.log
+2026-12-09T04:06:04Z 段 P171 の探りの煙(2 声・copy と P・道具が走る事の確かめ):
+  results/snv_p171_smoke/ (xd.json)
+2026-12-09T05:39:35Z results/snv_p172_smoke/ results/snv_p172_smoke.log — 段 P172 の道具の煙（1 声・値は読まず）
+2026-12-09T05:50:09Z results/diag_p173_smoke/ results/diag_p173_smoke.train.log — 段 P173 の項 --xm の煙（CPU・初めの値 floors だけを読んだ・値は論文の開示に残す）
+2026-12-09T06:49:29Z results/snv_p173_smoke/ results/snv_p173_smoke.log — 段 P173 step a の道具の煙（3 試行・値は読まず）
+2026-12-09T07:01:41Z results/diag_p174_smoke/ results/diag_p174_smoke.train.log — 段 P174 の GPU の煙（200 歩・学習の値は prereg の開示に残す）
+2026-12-09T08:53:03Z results/snv_p175_smoke/ results/snv_p175_smoke.log — 段 P175 step a の道具の煙（2 試行・値は読まず）

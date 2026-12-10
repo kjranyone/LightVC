@@ -27,6 +27,9 @@ ARMS = {
     "r5f": ({"SNV_F0V5": os.environ.get("P133_CK5", "results/snv_p133_t5/last.pt"), "SNV_GATE_IF0": "none", "SNV_F0V5_VETO": "1"}, "ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80+fb:anch" for t in ("snv_p138a_c", "snv_p138b_c", "snv_p138e_c"))),
     "c5fab": ({"SNV_F0V5": os.environ.get("P133_CK5", "results/snv_p133_t5/last.pt"), "SNV_GATE_IF0": "none", "SNV_F0V5_VETO": "1"}, "ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80+fb:anch" for t in ("snv_p133a_c", "snv_p133b_c"))),
     "c5fk64": ({"SNV_F0V5": os.environ.get("P133_CK5", "results/snv_p133_t5/last.pt"), "SNV_GATE_IF0": "none", "SNV_F0V5_VETO": "1"}, "ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80+fb:anch" for t in ("snv_p144a_c", "snv_p144b_c", "snv_p144e_c"))),
+    "c5fk128": ({"SNV_F0V5": os.environ.get("P133_CK5", "results/snv_p133_t5/last.pt"), "SNV_GATE_IF0": "none", "SNV_F0V5_VETO": "1"}, "ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80+fb:anch" for t in ("snv_p145a_c", "snv_p145b_c", "snv_p145e_c"))),
+    "c5fk64b2": ({"SNV_F0V5": os.environ.get("P133_CK5", "results/snv_p133_t5/last.pt"), "SNV_GATE_IF0": "none", "SNV_F0V5_VETO": "1"}, "ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80+fb:anch" for t in ('snv_p144a_c', 'snv_p150b_c', 'snv_p144e_c'))),
+    "c5fk128b2": ({"SNV_F0V5": os.environ.get("P133_CK5", "results/snv_p133_t5/last.pt"), "SNV_GATE_IF0": "none", "SNV_F0V5_VETO": "1"}, "ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80+fb:anch" for t in ('snv_p145a_c', 'snv_p150b128_c', 'snv_p145e_c'))),
     "candf": ({"SNV_F0V5": CK, "SNV_GATE_IF0": "none", "SNV_F0V5_VETO": "1"}, "ens:" + "|".join(f"{t}+mask:snv_p126_gate_i80+fb:anch" for t in ("snv_p133a_c", "snv_p133b_c", "snv_p133e_c"))),
 }
 KD = ("ef032", "ef100", "ef096", "em594", "ef048", "em596")

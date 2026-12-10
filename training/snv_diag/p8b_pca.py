@@ -23,16 +23,20 @@ def main() -> int:
     ck = opt.get("cpc", "results/snv_p2b_cpc/last.pt")
     out = DV.ROOT / opt.get("out", "results/snv_p8b/pca_c_P2b.npy")
     st = torch.load(DV.ROOT / ck, map_location="cpu", weights_only=False)
-    cm = CP.CPC().to(DV.DEV).eval()
+    nb = int(st["cpc"]["bmu"].shape[0]) if "bmu" in st["cpc"] else 0
+    cm = CP.CPC(nb).to(DV.DEV).eval()
     cm.load_state_dict(st["cpc"])
+    bs = CP.BinStore("v") if nb else None
     pool = [v for v in json.loads((DV.ROOT / "results/snv_p1_n/split.json").read_text())["train"] if opt.get("vsel") != "f" or not v.startswith("em")][::4]
     xs = []
     for v in pool:
         cs = []
+        fl = np.mean([bs.get(f"e1/{v}/t0{j}")[1] for j in (0, 1, 2)], 0) if nb else None
         for j in (0, 1, 2):
             u = T.load_utt(T.FEAT / f"e1/{v}/t0{j}.npz")
+            xb = torch.from_numpy(bs.rows(f"e1/{v}/t0{j}", fl, u["y"].shape[1]))[None].to(DV.DEV) if nb else None
             with torch.no_grad():
-                c = cm.encode(torch.from_numpy(CP.x_of(u, st["sig"]))[None].to(DV.DEV))[1][0].cpu().numpy().T
+                c = cm.encode(torch.from_numpy(CP.x_of(u, st["sig"]))[None].to(DV.DEV), xb)[1][0].cpu().numpy().T
             cs.append(c[u["v"] > 0])
         x = np.concatenate(cs)
         xs.append((x - x.mean(0))[::DV.SUB])

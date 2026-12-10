@@ -93,13 +93,14 @@ def pad_stats(w: np.ndarray, n_speech: int) -> dict:
     m[:a] = True
     m[a + n_speech:] = True
     sp = w[a:a + n_speech]
-    db = 20 * np.log10((np.sqrt((w[m] ** 2).mean()) + 1e-9) / (np.sqrt((sp ** 2).mean()) + 1e-9))
+    rp, rs = np.sqrt((w[m] ** 2).mean()) + 1e-9, np.sqrt((sp ** 2).mean()) + 1e-9
+    db = 20 * np.log10(rp / rs)
     Tn = P.n_frames(len(w))
     f0 = P.analyze(w[: Tn * P.H].astype(np.float32))["f0"]
     fm = np.zeros(Tn, bool)
     fm[: a // P.H] = True
     fm[(a + n_speech) // P.H:] = True
-    return {"pad_db": round(float(db), 2), "pad_vfrac": round(float((f0[fm[: len(f0)]] > 0).mean()), 3)}
+    return {"pad_db": round(float(db), 2), "pad_abs_db": round(float(20 * np.log10(rp)), 2), "sp_abs_db": round(float(20 * np.log10(rs)), 2), "pad_vfrac": round(float((f0[fm[: len(f0)]] > 0).mean()), 3)}
 
 
 def mel_amp(x: np.ndarray, f0: np.ndarray) -> np.ndarray:

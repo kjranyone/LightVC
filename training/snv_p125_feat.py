@@ -20,6 +20,7 @@ ST = {"": ROOT / "data/snv_p_feat_st", "x16": ROOT / "data/snv_p_feat_st_x16"}
 VER = os.environ.get("SNV_FEAT_VER") or (("v5f" if os.environ.get("SNV_F0V5_VETO") else "v5") if os.environ.get("SNV_F0V5") else "v4")
 OUT = {"": ROOT / f"data/snv_p_feat_{VER}", "x16": ROOT / f"data/snv_p_feat_x16_{VER}"}
 OUT_ST = {"": ROOT / f"data/snv_p_feat_st_{VER}", "x16": ROOT / f"data/snv_p_feat_st_x16_{VER}"}
+OUT["xw"] = ROOT / f"data/snv_p_feat_xw_{VER}"
 CONST = {"WIN_CAP_MS": 7.5, "W_YIN": 600, "TAU_UV_HZ": 500.0, "WIN_K": 3.0, "CT_MODE": ""}
 
 
@@ -57,15 +58,19 @@ def work(job: tuple) -> str:
 
 def jobs_of(kind: str) -> list[tuple]:
     out = []
-    g = "x16" if kind == "x16" else ""
+    g = "x16" if kind in ("x16", "xw") else ""
+    wdir, odir = (ROOT / "data/snv_p_wav_xw", OUT["xw"]) if kind == "xw" else (ROOT / "data/snv_p_wav_x16", OUT[g])
     ps = sorted(SRC[g].glob("e1*/*/*.npz")) if g else sorted((SRC[g] / kind).rglob("*.npz"))
     for p in ps:
         rel = p.relative_to(SRC[g])
-        w = ROOT / "data/snv_p_wav_x16" / rel.with_suffix(".wav") if g else EV.wav_path(str(rel.with_suffix("")))
+        w = wdir / rel.with_suffix(".wav") if g else EV.wav_path(str(rel.with_suffix("")))
         if w is None or not Path(w).exists():
             out.append((str(p), "", "", "", ""))
             continue
         st = ST[g] / rel
+        if kind == "xw":
+            out.append((str(p), str(w), str(odir / rel), "", ""))
+            continue
         out.append((str(p), str(w), str(OUT[g] / rel), str(st) if st.exists() else "", str(OUT_ST[g] / rel) if st.exists() else ""))
         if not g and Path(w).parent == p.parent:
             q = OUT[g] / rel.with_suffix(".wav")
@@ -100,6 +105,9 @@ def main() -> int:
         for root in (OUT[g], OUT_ST[g]):
             if root.exists():
                 (root / f"front_{VER}.json").write_text(json.dumps(man, ensure_ascii=False, indent=1))
+    if OUT["xw"].exists():
+        (OUT["xw"] / f"front_{VER}.json").write_text(json.dumps(man, ensure_ascii=False, indent=1))
+        (OUT["xw"] / "manifest.json").write_text((ROOT / "data/snv_p_wav_xw/manifest.json").read_text())
     xm = SRC["x16"] / "manifest.json"
     if OUT["x16"].exists() and xm.exists():
         (OUT["x16"] / "manifest.json").write_text(xm.read_text())

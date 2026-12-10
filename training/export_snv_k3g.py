@@ -124,6 +124,7 @@ def main() -> int:
     ap.add_argument("--front", default="")
     ap.add_argument("--voc-export", default="results/rvoc3hi/export_330k")
     ap.add_argument("--fb", default="anch")
+    ap.add_argument("--cm", default="")
     ap.add_argument("--f0v5-export", default="results/snv_p138_f0v5_export")
     ap.add_argument("--f0v5-embed", action="store_true")
     ap.add_argument("--out", default=str(ROOT / "results/snv_k3g_export"))
@@ -133,6 +134,7 @@ def main() -> int:
     front = Path(a.front) if a.front else ROOT / "results" / f"{a.gate}_export"
     gman = json.loads((front / "manifest.json").read_text())
     assert gman["cfg"]["kind"] == "gate" and gman["cfg"]["gate"] == f"results/{a.gate}/last.pt", "門の書き出し(前段)が --gate と違う"
+    assert (gman["cfg"].get("cmask") or {}).get("net", "") == (f"results/{a.cm}/last.pt" if a.cm else ""), "門の書き出しの経路の推定器(export_snv_cmask.py)が --cm と違う"
     f0v5 = os.environ.get("SNV_F0V5")
     f0 = ("v5_veto" if os.environ.get("SNV_F0V5_VETO") else "v5") if f0v5 else None
     if f0v5:
@@ -145,7 +147,8 @@ def main() -> int:
     torch.set_num_threads(1 if f0v5 else 4)
     names = a.members.split(",")
     gen = EV.load_gen()
-    sys = EV.System("ens:" + "|".join(f"{n}+mask:{a.gate}+fb:{a.fb}" for n in names), gen)
+    cmx = f"+cm:{a.cm}" if a.cm else ""
+    sys = EV.System("ens:" + "|".join(f"{n}+mask:{a.gate}{cmx}+fb:{a.fb}" for n in names), gen)
     fb_parts = [q for q in a.fb.split(",") if q]
     assert isinstance(sys, EV.Ens) and all(p.p3 and p.fb == fb_parts and not (p.tf or p.aw or p.cs or p.hp) for p in sys.parts)
     G = sys.parts[0].sep
@@ -160,7 +163,9 @@ def main() -> int:
                     "pca_k": int(p.Pl.P.shape[1]), "lags": list(p.Pl.lags), "shrink": float(p.Pl.shrink), "cb_s2": float(p.Pl.cb_s2)})
     W = int(WIN_MS * 1e-3 * P.SR)
     has_c0bg = len(fb_parts) == 2 and fb_parts[0].startswith("c0bg") and fb_parts[1] == "anch"
-    assert fb_parts == ["anch"] or has_c0bg, f"未対応の fb: {a.fb}"
+    amin = fb_parts[0] if fb_parts in (["anchm"], ["anchmu"]) else ""
+    assert fb_parts == ["anch"] or has_c0bg or amin, f"未対応の fb: {a.fb}"
+    ithr = float(os.environ.get("SNV_GATE_ITHR") or getattr(G, "inst_thr", None) or G.thr)
     cfg = {"kind": "k3g", "half": bool(os.environ.get("SNV_WF16")), "kv16": bool(os.environ.get("SNV_KV16")), "target_v4": EV.FEAT.name.endswith("_v4") or bool(f0v5), "members": mem, "gate": f"results/{a.gate}/last.pt",
            "fb": "c0bg+anch" if has_c0bg else "anch", "D_Y": T.D_Y, "D_A": T.D_A, "ch": 256, "zdim": 256, "heads": 4, "dk": 64, "dv": 16, "dils": [1, 2, 4, 8, 16, 32] * 2,
            "attn_after": 3, "K_SEMI": K_SEMI, "cpc_dils": [1, 2, 4, 8, 16, 32], "tau": float(CM.TAU), "ln_eps": 1e-5,
@@ -168,6 +173,10 @@ def main() -> int:
            "anchor": {"alphas": [float(v) for v in AN.ALPHAS], "fit_hz": AN.FIT_HZ, "mel_hz": [float(v) for v in AN.mel_hz()], "c0_sil": float(T.PA.C0_SIL)}}
     if f0v5:
         cfg |= {"f0": f0, "f0v5": f0v5, "gate_if0": "none"}
+    if a.cm:
+        cfg["cmask"] = f"results/{a.cm}/last.pt"
+    if amin:
+        cfg["anch_min"] = {"thr": ithr, "unvoiced_only": amin == "anchmu", "fb": amin}
     if a.f0v5_embed:
         man5 = json.loads((ROOT / a.f0v5_export / "manifest.json").read_text())
         w5 = np.fromfile(ROOT / a.f0v5_export / "weights.bin", "<f4")
@@ -229,13 +238,22 @@ def main() -> int:
         assert all(np.array_equal(m["u"][q], m0["u"][q]) for q in ("y", "v", "lf", "f0", "gate")) and np.array_equal(m["uo"][0]["y"], m0["uo"][0]["y"]), "組ごとの前段の出力が違う"
         assert torch.equal(m["yw"], m0["yw"]) and m["alpha"] == m0["alpha"] and torch.equal(m["ry"], m0["ry"]), "組ごとの錨が違う"
     assert [bool(p.envc) for p in sys.parts].count(True) >= 1 and all(("yc" in m["u"]) == bool(p.envc) for p, m in zip(sys.parts, ms))
-    assert torch.equal(sum(m["yf"][:, :29] for m in ms) / len(ms), yo_ens), "組の出力の平均が Ens.convert と違う"
+    def amin_rule(yo_: torch.Tensor) -> tuple[torch.Tensor, int]:
+        if not amin:
+            return yo_, 0
+        tt = lambda z: torch.from_numpy(np.asarray(z))[None, None]
+        gi = (tt(m0["u"]["gate_p"]) >= ithr) & (tt(m0["u"]["gate"]) <= 0.5) & (m0["yw"][:, :1] < yo_[:, :1])
+        if amin == "anchmu":
+            gi = gi & (tt(m0["u"]["v"]) <= 0.5)
+        return torch.where(gi, m0["yw"], yo_), int(gi.sum())
+    assert torch.equal(amin_rule(sum(m["yf"][:, :29] for m in ms) / len(ms))[0], yo_ens), "組の出力の平均が Ens.convert と違う"
     avg_raw = sum(m["yo"][:, :29] for m in ms) / len(ms)
     if has_c0bg:
         avg_c0bg = sys.parts[0].fallback(fb_parts[0], m0["u"], m0["y"], m0["v"], m0["a"], avg_raw, stat, S[0])
         once = torch.where(torch.from_numpy(g)[None, None], m0["yw"], avg_c0bg)
     else:
         once = torch.where(torch.from_numpy(g)[None, None], m0["yw"], avg_raw)
+    once, n_amin = amin_rule(once)
     d_once = float((once - yo_ens).abs().max())
     assert d_once <= 1e-6, f"平均の後に錨を 1 回の形が Ens と違う({d_once})"
     me = next(m for p, m in zip(sys.parts, ms) if p.envc)
@@ -245,6 +263,8 @@ def main() -> int:
     oyc = np.concatenate([q["yc"] for q in me["uo"]], 1)
     w(fx, "x", mixed), w(fx, "fenv", fenv.T)
     w(fx, "src_y", m0["y"][0].T), w(fx, "src_yc", me["yk"][0].T), w(fx, "src_v", m0["v"][0]), w(fx, "src_lf_k", m0["lf"][0]), w(fx, "src_gate", g.astype(np.float32))
+    if amin:
+        w(fx, "src_gate_p", m0["u"]["gate_p"])
     if has_c0bg:
         w(fx, "src_c0_20", m0["u"]["c0_20"]), w(fx, "src_gate_p", m0["u"]["gate_p"])
         w(fx, "op_c0_20", np.concatenate([q["c0_20"] for q in m0["uo"]]))
@@ -259,7 +279,7 @@ def main() -> int:
     mon_k = g | ((m0["u"]["gate_p"] >= float(G.thr)) if getattr(G, "inst_mask", False) else False)
     fmask_k = int(np.nonzero(mon_k)[0][0]) if mon_k.any() else int(tr[0][0])
     (fx / "shapes.json").write_text(json.dumps({"T": Tn, "Tr_op": int(oyc.shape[1]), "Tr_t": int(m0["ry"].shape[-1]), "k": K_SEMI, "members": len(ms), "envc": [bool(p.envc) for p in sys.parts], "alpha": m0["alpha"],
-                                                "music": Path(music).name, "mus_s": list(XG.MUS), "snr_db": XG.SNR, "transitions": tr, "first_mask": fmask_k, "gate_open": float(g.mean()), "anchor_once_vs_ens_max_abs": d_once}, indent=1))
+                                                "music": Path(music).name, "mus_s": list(XG.MUS), "snr_db": XG.SNR, "transitions": tr, "first_mask": fmask_k, "gate_open": float(g.mean()), "anchor_once_vs_ens_max_abs": d_once, "anch_min_frames": n_amin}, indent=1))
     waves = {"op": op_x, "alt": alt_x, "refs": [rx for rx, _ in rf]}
     shapes = {"k": K_SEMI, "refs": len(rf), "members": names, "gate": f"results/{a.gate}/last.pt", "front": str(front.resolve().relative_to(ROOT.resolve())), "model": str(out.resolve().relative_to(ROOT.resolve())),
               "voc": a.voc_export, "alpha": m0["alpha"], "op_gate_open": float(m0["uo"][0]["gate_open"])}

@@ -38,7 +38,7 @@ class Play(nn.Module):
     def __init__(self, ck: Path) -> None:
         super().__init__()
         st = torch.load(ck, map_location="cpu", weights_only=False)
-        self.cpc = CP.CPC()
+        self.cpc = CP.CPC(int(st["cpc"]["bmu"].shape[0]) if "bmu" in st["cpc"] else 0)
         self.cpc.load_state_dict(st["cpc"])
         self.cpc.requires_grad_(False).eval()
         self.register_buffer("sig", torch.from_numpy(np.asarray(st["sig"], np.float32)))
@@ -50,7 +50,9 @@ class Play(nn.Module):
         return self
 
     def ctx(self, y: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        return self.cpc.encode(CP.x_torch(torch.cat([y, v[:, None]], 1), self.sig))[1]
+        nb = self.cpc.nb
+        assert y.shape[1] == T.D_Y + 2 * nb if nb else y.shape[1] >= T.D_Y, ("符号の入力の行の数", y.shape[1], nb)
+        return self.cpc.encode(CP.x_torch(torch.cat([y[:, : T.D_Y], v[:, None]], 1), self.sig), y[:, T.D_Y:] if nb else None)[1]
 
     def mean_of(self, y: torch.Tensor, v: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
         c = self.ctx(y, v)
@@ -89,8 +91,8 @@ class PlayW(Play):
         D = cov.shape[-1]
         tr = cov.diagonal(dim1=-2, dim2=-1).sum(-1) / D
         cov = (1 - self.shrink) * cov + self.shrink * tr[:, None, None] * torch.eye(D, dtype=cov.dtype, device=cov.device)
-        e, q = torch.linalg.eigh(cov)
-        Wm = ((q / e.clamp(min=1e-8).sqrt()[:, None, :]) @ q.transpose(-1, -2)).float()
+        e, q = torch.linalg.eigh(cov.cpu())
+        Wm = ((q / e.clamp(min=1e-8).sqrt()[:, None, :]) @ q.transpose(-1, -2)).float().to(cov.device)
         st: tuple = (mu, Wm)
         if self.cb_s2 is not None:
             import snv_cmn as CM

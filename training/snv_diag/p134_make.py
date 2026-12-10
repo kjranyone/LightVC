@@ -38,7 +38,14 @@ import train_snv_p1 as T
 ROOT = EV.ROOT
 OUT = ROOT / "results/snv_p134/wav"
 G = "+mask:snv_p126_gate_i80+fb:anch"
-SYS = {"base": "ens:" + "|".join(f"snv_p125{q}_c{G}" for q in "abe"), "k129": "ens:" + "|".join(f"snv_p125{q}_c{G}" for q in "abe"), "k133": "ens:" + "|".join(f"snv_p133{q}_c{G}" for q in "abe"), "k138c": "ens:" + "|".join(f"snv_p133{q}_c{G}" for q in "abe"), "k138f": "ens:" + "|".join(f"snv_p133{q}_c{G}" for q in "abe"), "k138r": "ens:" + "|".join(f"snv_p138{q}_c{G}" for q in "abe"), **{f"k142_{m}": "ens:" + "|".join(f"snv_p133{q}_c{G}" for q in m) for m in ("a", "b", "e", "ae", "ab", "be", "abe")}, "k143_k64a": f"ens:diag_p143_k64a_c{G}", "k144": "ens:" + "|".join(f"snv_p144{q}_c{G}" for q in "abe")}
+SYS = {"base": "ens:" + "|".join(f"snv_p125{q}_c{G}" for q in "abe"), "k129": "ens:" + "|".join(f"snv_p125{q}_c{G}" for q in "abe"), "k133": "ens:" + "|".join(f"snv_p133{q}_c{G}" for q in "abe"), "k138c": "ens:" + "|".join(f"snv_p133{q}_c{G}" for q in "abe"), "k138f": "ens:" + "|".join(f"snv_p133{q}_c{G}" for q in "abe"), "k138r": "ens:" + "|".join(f"snv_p138{q}_c{G}" for q in "abe"), **{f"k142_{m}": "ens:" + "|".join(f"snv_p133{q}_c{G}" for q in m) for m in ("a", "b", "e", "ae", "ab", "be", "abe")}, "k143_k64a": f"ens:diag_p143_k64a_c{G}", "k144": "ens:" + "|".join(f"snv_p144{q}_c{G}" for q in "abe"), "k145": "ens:" + "|".join(f"snv_p145{q}_c{G}" for q in "abe"), **{f"k146_{r}": "ens:" + "|".join(f"snv_p144{q}_c{G}" for q in "abe") for r in ("r2c", "r3", "r6", "r9")}}
+SYS |= {"k151_a": f"ens:snv_p144a_c{G}", "k151_px1a": f"ens:diag_p151_px1a_c{G}"}
+SYS |= {"k150_64": "ens:" + "|".join(f"{t}{G}" for t in ("snv_p144a_c", "snv_p150b_c", "snv_p144e_c")), "k150_128": "ens:" + "|".join(f"{t}{G}" for t in ("snv_p145a_c", "snv_p150b128_c", "snv_p145e_c"))}
+SYS |= {"k155": "ens:" + "|".join(f"snv_p155{q}_c{G}" for q in "abe")}
+SYS |= {"k157": "ens:" + "|".join(f"snv_p157{q}_c{G}" for q in "abe"), "k157k": "ens:" + "|".join(f"snv_p157{q}_k{G}" for q in "abe")}
+SYS |= {"k156": "ens:" + "|".join(f"snv_p156{q}_c{G}" for q in "abe"), "k156k": "ens:" + "|".join(f"snv_p156{q}_k{G}" for q in "abe")}
+SYS |= {"k154c": "ens:" + "|".join(f"snv_p154{q}_c+mask:snv_p126_gate_i80+cm:snv_p153_u+fb:anch" for q in "abe"), "k154k": "ens:" + "|".join(f"snv_p154{q}_k{G}" for q in "abe")}
+REFSPEC = {"k146_r2c": ((0, 1), 5.0), "k146_r6": ((0, 1, 2, 3, 4, 6), 0.0), "k146_r9": ((0, 1, 2, 3, 4, 6, 7, 8, 9), 0.0)}
 
 
 def lw(p: Path) -> np.ndarray:
@@ -52,7 +59,7 @@ def wr(arm: str, v: str, w: np.ndarray) -> None:
 
 @torch.no_grad()
 def main(arm: str) -> None:
-    assert (arm in ("k133", "k138c", "k138f", "k138r") or arm.startswith(("k142_", "k143_", "k144"))) == bool(os.environ.get("SNV_F0V5")) and (arm in ("k138f", "k138r") or arm.startswith(("k142_", "k143_", "k144"))) == bool(os.environ.get("SNV_F0V5_VETO")) and (arm == "k129") == bool(os.environ.get("SNV_YGV")), "腕と環境変数が合わない"
+    assert (arm in ("k133", "k138c", "k138f", "k138r") or arm.startswith(("k142_", "k143_", "k144", "k145", "k146", "k150", "k151", "k154", "k155", "k156", "k157"))) == bool(os.environ.get("SNV_F0V5")) and (arm in ("k138f", "k138r") or arm.startswith(("k142_", "k143_", "k144", "k145", "k146", "k150", "k151", "k154", "k155", "k156", "k157"))) == bool(os.environ.get("SNV_F0V5_VETO")) and (arm == "k129") == bool(os.environ.get("SNV_YGV")), "腕と環境変数が合わない"
     gen = EV.load_gen()
     S = EV.Ens(SYS[arm], gen)
     d480 = getattr(gen, "delay", 240) == 480
@@ -61,13 +68,16 @@ def main(arm: str) -> None:
     nv = int(os.environ.get("NV", "0"))
     val = val[:nv] if nv else val
     for v in val:
-        refs = [PE.raw_utt(lw(ROOT / f"data/snv_e1/{v}/t0{j}.wav")) for j in (0, 1, 2)]
+        rj, rs = REFSPEC.get(arm, ((0, 1, 2), 0.0))
+        refs = [PE.raw_utt(lw(ROOT / f"data/snv_e1/{v}/t0{j}.wav")[: int(rs * EV.SR) if rs else None]) for j in rj]
         st = S.structure("t" + v, refs)
-        u = PE.raw_utt(lw(ROOT / f"data/snv_p_wav_x16/e1/{v}/t05.wav"))
-        enr = [PE.raw_utt(lw(ROOT / f"data/snv_p_wav_x16/e1/{v}/t0{j}.wav")) for j in (0, 1, 2)]
+        sd = os.environ.get("P134_SRC") or ("data/snv_e1" if os.environ.get("P134_SELF") else "data/snv_p_wav_x16/e1")
+        u = PE.raw_utt(lw(ROOT / f"{sd}/{v}/t05.wav"))
+        enr = [PE.raw_utt(lw(ROOT / f"{sd}/{v}/t0{j}.wav")) for j in (0, 1, 2)]
         med = lambda us: float(np.median(np.concatenate([q["f0"][q["f0"] > 0] for q in us])))
-        k_st = float(12.0 * np.log2(med(refs) / med([S.parts[0].prep(q) for q in enr])))
-        wr({"base": "K", "k129": "K129", "k133": "K133", "k138c": "K138C", "k138f": "K138F", "k138r": "K138R"}.get(arm, arm.upper()), v, S.convert(u, enr, st, k_st))
+        r3 = refs if rj == (0, 1, 2) and not rs else [PE.raw_utt(lw(ROOT / f"data/snv_e1/{v}/t0{j}.wav")) for j in (0, 1, 2)]
+        k_st = float(12.0 * np.log2(med(r3) / med([S.parts[0].prep(q) for q in enr])))
+        wr({"base": "K", "k129": "K129", "k133": "K133", "k138c": "K138C", "k138f": "K138F", "k138r": "K138R"}.get(arm, arm.upper()) + os.environ.get("P134_SUF", "_SELF" if os.environ.get("P134_SELF") else ""), v, S.convert(u, enr, st, k_st))
         if arm == "base":
             x = lw(ROOT / f"data/snv_e1/{v}/t05.wav")
             x = x[: P.n_frames(len(x)) * P.H]

@@ -165,7 +165,7 @@ def render(gen: R.RVoc, it: dict, dev: str) -> np.ndarray:
 
 def run_unit_tests(gen: R.RVoc, vals: list[dict], smooth: float, sync_f0: bool, delay: int, dev: str) -> None:
     fr_ramp = np.arange(300, dtype=np.float32)[None]
-    sm_ramp = P.causal_smooth(fr_ramp, smooth)
+    sm_ramp = P.causal_smooth(fr_ramp, smooth) if smooth > 0 else fr_ramp
     f_ramp = delay_1f(fr_ramp[0]) if sync_f0 else fr_ramp[0]
     s = 100
     expected_frame = float(s - 1) if (smooth == 0.25 and sync_f0) else float(s)

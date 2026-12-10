@@ -28,7 +28,7 @@ import p125_eval as E5
 ROOT = E5.ROOT
 CIRC = os.environ.get("P133_CIRC", "p133")
 SFX = "" if CIRC == "p133" else "_x"
-SYS = "ens:" + "|".join(f"snv_{CIRC}{q}_c+mask:snv_p126_gate_i80+fb:anch" for q in os.environ.get("P133_MEMBERS", "abe"))
+SYS = os.environ.get("P133_SYS") or "ens:" + "|".join(f"snv_{CIRC}{q}_c+mask:snv_p126_gate_i80+fb:anch" for q in os.environ.get("P133_MEMBERS", "abe"))
 
 
 def main() -> None:

@@ -1,0 +1,6 @@
+# 2026-12-06T21:59:50Z 段 P150 の煙テスト(p150_chain.sh snv_p150_smoke 200 200・端から端の確かめ・本番は snv_p150b)
+- results/snv_p150_smoke128_c
+- results/snv_p150_smoke128.train.log
+- results/snv_p150_smoke_c
+- results/snv_p150_smoke_cpc
+- results/snv_p150_smoke.train.log

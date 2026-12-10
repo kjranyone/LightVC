@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+F='ens:snv_p145a_c+mask:snv_p126_gate_i80+fb:anch|snv_p145b_c+mask:snv_p126_gate_i80+fb:anch|snv_p145e_c+mask:snv_p126_gate_i80+fb:anch'
+O=results/snv_p145
+Q=results/snv_p133
+exec 9> ../results/snv_p97/gpu_row.lock
+flock 9
+export OMP_NUM_THREADS=4 SNV_ESM=1 SNV_ENVC=1 SNV_WF16=1 SNV_KV16=1 SNV_DEV=cuda HF_HUB_DISABLE_IMPLICIT_TOKEN=1
+export SNV_FEAT=data/snv_p_feat_v5t5f SNV_WIN_CAP_MS=7.5 SNV_W_YIN=600 SNV_TAU_UV=500
+export SNV_RCK=results/snv_p123_s/snap/ema_20k.pt SNV_F0V4=1 SNV_F0V5=results/snv_p133_t5/last.pt SNV_GATE_IF0=none SNV_F0V5_VETO=1 P133_ODIR=$O P133_MEMBERS=abe
+
+echo "=== [0/6] item 8 $(date -u +%T) ==="
+[ -d ../$Q/ear/raw_c5fk128 ] || SNV_GUARD=1 uv run --no-sync python snv_diag/p133_make_ear.py arm=c5fk128 > ../$O/make_c5fk128.log 2>&1 || { tail -30 ../$O/make_c5fk128.log; exit 1; }
+[ -f ../$Q/item8_c5fk128.json ] || P133_CK=results/snv_p133_t5/last.pt P133_CAND=c5fk128 uv run --no-sync python snv_diag/p133_item8.py > ../$O/item8_c5fk128.log 2>&1 || { tail -30 ../$O/item8_c5fk128.log; exit 1; }
+
+echo "=== [1/6] new gates $(date -u +%T) ==="
+[ -f ../$O/new_c5fk128.json ] || P133_ARMS=c5fk128 SNV_GUARD=1 uv run --no-sync python snv_diag/p133_new.py > ../$O/new.log 2>&1 || { tail -30 ../$O/new.log; exit 1; }
+tail -n 1 ../$O/new.log | cut -c1-600
+
+echo "=== [2/6] P120 & probe4 $(date -u +%T) ==="
+[ -f ../$O/eval_probes_x.json ] || SNV_GUARD=1 P133_CIRC=p145 uv run --no-sync python snv_diag/p133_eval.py > ../$O/eval.log 2>&1 || { tail -30 ../$O/eval.log; exit 1; }
+grep -E "^(P120|PROBE4)" ../$O/eval.log | cut -c1-700
+
+echo "=== [3/6] bgm $(date -u +%T) ==="
+[ -f ../$O/bgm_K128.json ] || uv run --no-sync python snv_diag/i13_bgm_dev_probe.py "$F" n=6 pool=dev mix=0 conds=mus10,lead0,claplead15 out=$O/bgm_K128.json > ../$O/bgm_K128.log 2>&1 || { tail -30 ../$O/bgm_K128.log; exit 1; }
+grep -E '"cer"|pad_db_median|"mus10"|"lead0"|"claplead15"|\|F"|\|self"' ../$O/bgm_K128.log | tail -n 30
+
+echo "=== [4/6] ff216 $(date -u +%T) ==="
+[ -f ../$O/ff216a_K128.json ] || uv run --no-sync python snv_diag/p3_ff_probe.py "$F" js=3,4,5 out=$O/ff216a_K128.json
+[ -f ../$O/ff216b_K128.json ] || uv run --no-sync python snv_diag/p3_ff_probe.py "$F" js=6,7,8 out=$O/ff216b_K128.json
+
+echo "=== [5/6] devB land (k=0,7) $(date -u +%T) ==="
+[ -f ../$Q/land_devB_c5fk128.json ] || SNV_GUARD=1 uv run --no-sync python snv_diag/p133_land.py arm=c5fk128 set=devB n=81 > ../$O/land_devB_c5fk128.log 2>&1 || { tail -20 ../$O/land_devB_c5fk128.log; exit 1; }
+tail -n 1 ../$O/land_devB_c5fk128.log
+uv run --no-sync python snv_diag/p133_land.py arm=sum set=devB > ../$O/land_devB_sum.log 2>&1
+
+echo "=== [6/6] devB CER / M (k=0,7 と 12) $(date -u +%T) ==="
+for part in "0,7:" "12:_k12"; do
+  ks=${part%%:*}; sfx=${part##*:}
+  [ -f ../$O/devb_rows${sfx}_c5fk128.json ] || SNV_KS=$ks SNV_GUARD=1 uv run --no-sync python snv_dev_eval.py "$F" set=devB n=81 out=$O/devb_rows${sfx}_c5fk128.json prereg=results/snv_p145/prereg.yaml > ../$O/devb${sfx}_c5fk128.log 2>&1 || { tail -20 ../$O/devb${sfx}_c5fk128.log; exit 1; }
+  uv run --no-sync python snv_diag/p96_pair_diff.py ../results/snv_p144/devb_rows${sfx}_c5fk64.json ../$O/devb_rows${sfx}_c5fk128.json ../$O/pair_devb${sfx}_k128_vs_k64.json devB
+done
+echo "=== ALL STAGE P145 GATES DONE $(date -u +%T) ==="

@@ -77,10 +77,18 @@ def fit_main(opt: dict) -> int:
         split["train"] = [v for v in split["train"] if not v.startswith("em")]
     cpc, pca = opt.get("cpc", "results/snv_p2b_cpc/last.pt"), opt.get("pca", "results/snv_p8b/pca_c_P2b.npy")
     Pl = P3.PlayW(ROOT / cpc, ROOT / pca, lags=lags, shrink=shrink).to("cuda").eval()
+    bs = None
+    if Pl.cpc.nb:
+        import train_snv_p2_cpc as CP
+        bs = CP.BinStore("v")
     xs = []
     with torch.no_grad():
         for v in split["train"]:
-            us = [T.load_utt(p) for p in sorted((T.FEAT / "e1" / v).glob("t0*.npz"))]
+            ps = sorted((T.FEAT / "e1" / v).glob("t0*.npz"))
+            us = [T.load_utt(p) for p in ps]
+            if bs is not None:
+                fl = np.mean([bs.get(f"e1/{v}/{p.stem}")[1] for p in ps[:3]], 0)
+                us = [u | {"y": np.concatenate([u["y"], bs.rows(f"e1/{v}/{p.stem}", fl, u["y"].shape[1])], 0)} for u, p in zip(us, ps)]
             ry = torch.from_numpy(np.concatenate([u["y"] for u in us[:3]], 1))[None].cuda()
             rv = torch.from_numpy(np.concatenate([u["v"] for u in us[:3]]))[None].cuda()
             st = Pl.mean_of(ry, rv, torch.ones(rv.shape, dtype=torch.bool, device="cuda"))

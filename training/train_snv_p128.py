@@ -79,10 +79,28 @@ def pools_for(voices: list[str], clean_th: float) -> tuple[list[tuple[Path, Path
     return e1_list, nv_list, clean_voices
 
 
+HALF = False
+
+
+def half2(a: np.ndarray) -> np.ndarray:
+    q = np.concatenate([a[..., :1], a[..., :-1]], -1)
+    return (0.5 * (q + a)).astype(np.float32)
+
+
+def half_f0(f0: np.ndarray) -> np.ndarray:
+    q = np.concatenate([f0[:1], f0[:-1]])
+    both = (q > 0) & (f0 > 0)
+    return np.where(both, np.sqrt(np.maximum(q, 1e-6) * np.maximum(f0, 1e-6)), np.where(f0 > 0, f0, q)).astype(np.float32)
+
+
 def feat_copy(f: Path, smooth: float, sync_f0: bool) -> dict:
     d = np.load(f)
     f0 = d["f0"].astype(np.float32)
     per = d["per"].astype(np.float32)
+    if HALF:
+        f0 = half_f0(f0)
+        c = P.cond({"f0": f0, "env": half2(d["env"]), "per": half2(per)}, smooth=0.0)
+        return {"f0": f0, "c": c}
     if sync_f0:
         f0 = delay_1f(f0)
         per = delay_1f(per)
@@ -97,9 +115,11 @@ def feat_y(f: Path, smooth: float, sync_f0: bool) -> dict:
         f0 = delay_1f(f0)
     n = min(len(f0), y.shape[1])
     f0, y = f0[:n], y[:, :n]
+    if HALF:
+        f0, y = half_f0(f0), half2(y)
     v = (f0 > 0).astype(np.float32)[None]
     lf = np.where(f0 > 0, np.log(np.maximum(f0, 1.0) / 200.0), 0.0)[None]
-    env = P.causal_smooth(y[:25], smooth) if smooth > 0 else y[:25]
+    env = P.causal_smooth(y[:25], smooth) if smooth > 0 and not HALF else y[:25]
     return {"f0": f0, "c": np.concatenate([env, lf, v, np.clip(y[25:29], 0, 1.5) * v], 0).astype(np.float32)}
 
 
@@ -199,13 +219,13 @@ def render(gen: R.RVoc, it: dict, dev: str) -> np.ndarray:
 
 
 def run_unit_tests(gen: R.RVoc, vals: list[dict], smooth: float, sync_f0: bool, delay: int, dev: str) -> None:
-    fr_ramp = np.arange(300, dtype=np.float32)[None]
-    sm_ramp = P.causal_smooth(fr_ramp, smooth)
-    f_ramp = delay_1f(fr_ramp[0]) if sync_f0 else fr_ramp[0]
+    fr_ramp = np.arange(1, 301, dtype=np.float32)[None]
+    sm_ramp = half2(fr_ramp) if HALF else P.causal_smooth(fr_ramp, smooth) if smooth > 0 else fr_ramp
+    f_ramp = half_f0(fr_ramp[0]) if HALF else delay_1f(fr_ramp[0]) if sync_f0 else fr_ramp[0]
     s = 100
-    expected_frame = float(s - 1) if (smooth == 0.25 and sync_f0) else float(s)
-    assert abs(float(sm_ramp[0, s]) - expected_frame) < 1e-5, (float(sm_ramp[0, s]), expected_frame)
-    assert abs(float(f_ramp[s]) - expected_frame) < 1e-5, (float(f_ramp[s]), expected_frame)
+    expected_frame = float(s - 0.5) if HALF else float(s - 1) if (smooth == 0.25 and sync_f0) else float(s)
+    assert abs(float(sm_ramp[0, s]) - (expected_frame + 1)) < 1e-4, (float(sm_ramp[0, s]), expected_frame + 1)
+    assert abs(float(f_ramp[s]) - (expected_frame + 1)) < (2e-3 if HALF else 1e-5), (float(f_ramp[s]), expected_frame + 1)
 
     wav_ramp = np.arange(5000 * N.HOP, dtype=np.float32)
     seg = wav_ramp[s * N.HOP - delay : s * N.HOP - delay + SEG]
@@ -316,12 +336,20 @@ def main() -> int:
     ap.add_argument("--delay", type=int, default=480)
     ap.add_argument("--nv_prob", type=float, default=0.10)
     ap.add_argument("--ycond", type=float, default=0.5)
+    ap.add_argument("--init", default="")
+    ap.add_argument("--ydir", default="")
+    ap.add_argument("--half", type=int, default=0)
     ap.add_argument("--clean_d", type=float, default=0.0)
     ap.add_argument("--snap_every", type=int, default=5000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--resume", action="store_true")
     a = ap.parse_args()
+    global YC, HALF
+    if a.ydir:
+        YC = ROOT / a.ydir
+    HALF = bool(a.half)
+    assert not HALF or (a.smooth == 0 and not a.sync_f0 and a.delay == N.DELAY + N.HOP // 2), "--half 1 は --smooth 0 --sync_f0 0 --delay 360 と組む(段 P176 step d)"
     assert 0 <= a.delay <= 2 * N.DELAY
     prereg_path = ROOT / a.prereg
     if not a.smoke and not prereg_path.exists():
@@ -354,7 +382,7 @@ def main() -> int:
     )
 
     resume = a.resume and (out / "last.pt").exists()
-    st = torch.load(out / "last.pt" if resume else CK, map_location="cpu", weights_only=False)
+    st = torch.load(out / "last.pt" if resume else (ROOT / a.init if a.init else CK), map_location="cpu", weights_only=False)
     it0 = int(st.get("it", 0)) if resume else 0
     base = int(st["step"]) - (it0 if resume else 0)
     cfg = st["cfg"]
@@ -399,6 +427,7 @@ def main() -> int:
             "env_smooth": a.smooth,
             "sync_f0": sync_flag,
             "delay": a.delay,
+            "half": bool(a.half),
             "nv_prob": a.nv_prob,
             "clean_d": a.clean_d,
             "ycond": a.ycond,

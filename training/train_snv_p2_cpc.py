@@ -42,6 +42,9 @@ CPC(同じ発話の中の負例)には声を持つ得が無く、再現の損失
 係数ごとの標準偏差 = results/snv_p85/jitter_shape.json の s(本物の男声の崩れる源の、包絡のフレームごとの余分な揺れの見積もり)× 発話ごとの倍率 U(0, g)。
 その文脈 c から、加工しない入力の未来 z を当てる InfoNCE を他の視点と平均する(--xview と組む)。当てる先は加工しない音のまま。
 --seed n = 重みの初めの値・束の並び・乱しの乱数の種(渡さないと、これまでどおり束と乱しは 0・重みは種なし)。
+--bins(段 P165・paper_snv 系 4h)= 符号器の入力に、門と同じ SEP.Front の升の特徴(256・data/snv_p_bins_{v,x16})と声ごとの床(普通の発話の 10 百分位の平均)を CPC の nb の枝で足す(枝は既定の初めの値)。
+乱しの視点と版の視点の升の特徴にも、包絡と同じ α と傾きを帯の中心の周波数の上で掛ける(bins_aug_mats)。--aug --xview だけと組む。
+    cd training && SNV_FEAT=data/snv_p_feat_v5 SNV_XFEAT=data/snv_p_feat_x16_v5 uv run --no-sync python train_snv_p2_cpc.py --tag diag_p165f_cpc --aug --xview --bins --seed 2 --prereg results/snv_p165/prereg.yaml
 --ctc λ(段 P81・paper_snv 系 2x (xvii))= 補助の損失: 普通の発話の全長(伸縮・傾きの乱しを掛ける)の文脈 c を 4 フレームずつ平均して(50 fps)2 層の頭を置き、台詞の音素の列(results/snv_p81/phones.json = 合成の台詞の文を辞書の G2P に通したもの)を CTC で当てる(1 歩に N_CTC 本)。
 音素の無い発声には掛けない。頭は符号に入れない(演奏は c のまま・推論で使わない)。
     cd training && uv run --no-sync python train_snv_p2_cpc.py --tag diag_snv_p81_ccpc --aug --xview --dview --ctc 0.5 --init results/snv_p30_dcpc/last.pt --steps 10000 --prereg results/snv_p81/prereg.yaml
@@ -103,17 +106,33 @@ def corpus_scale(us: list[dict]) -> np.ndarray:
 
 
 class CPC(nn.Module):
-    def __init__(self) -> None:
+    """nb > 0(段 P157・paper_snv 命題 6g)= 升の枝: 門と同じ SEP.Front の nb 次元 b と、操作者の登録の場の床 fl(発話ごとの 10 百分位の平均)を、
+    [(b − bmu) / bsd, (b − fl) / bsd] にして因果の畳み込み eb(幅 3・0 で始める)で e1 の前の活性に足す。encode の xb = [b; fl](2·nb 行)。nb = 0 は元の形と 1 bit 同じ。"""
+
+    def __init__(self, nb: int = 0) -> None:
         super().__init__()
+        self.nb = nb
         self.e1 = nn.Conv1d(D_IN, CH, 3)
         self.e2 = nn.Conv1d(CH, CH, 3, dilation=2)
         self.e3 = nn.Conv1d(CH, CH, 1)
         self.ar_in = nn.Conv1d(CH, CH, 1)
         self.ar = nn.ModuleList([T.GBlock(CH, d) for d in (1, 2, 4, 8, 16, 32)])
         self.W = nn.ModuleList([nn.Linear(CH, CH) for _ in KS])
+        if nb:
+            self.eb = nn.Conv1d(2 * nb, CH, 3)
+            nn.init.zeros_(self.eb.weight), nn.init.zeros_(self.eb.bias)
+            self.register_buffer("bmu", torch.zeros(nb))
+            self.register_buffer("bsd", torch.ones(nb))
 
-    def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        h = F.relu(self.e1(F.pad(x, (2, 0))))
+    def branch(self, xb: torch.Tensor) -> torch.Tensor:
+        b, fl = xb[:, : self.nb], xb[:, self.nb: 2 * self.nb]
+        mu, sd = self.bmu[None, :, None], self.bsd[None, :, None]
+        return self.eb(F.pad(torch.cat([(b - mu) / sd, (b - fl) / sd], 1), (2, 0)))
+
+    def encode(self, x: torch.Tensor, xb: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        assert (xb is not None) == bool(self.nb), ("升の枝の入力と nb が合わない", self.nb)
+        h = self.e1(F.pad(x, (2, 0)))
+        h = F.relu(h + self.branch(xb) if self.nb else h)
         h = F.relu(self.e2(F.pad(h, (4, 0))))
         z = self.e3(h)
         z = F.layer_norm(z.transpose(1, 2), (CH,)).transpose(1, 2)
@@ -206,7 +225,11 @@ def load(names: list[str], sig: np.ndarray | None = None) -> tuple[list[np.ndarr
     return [np.concatenate([u["y"], u["v"][None]], 0) for u in us], sig, lab
 
 
-def batch(ys: list[np.ndarray], bs: int, rng: random.Random, lab: list[int] | None = None, js: list | None = None, xs2: list[np.ndarray] | None = None, xs3: tuple | None = None) -> tuple:
+def batch(ys: list[np.ndarray], bs: int, rng: random.Random, lab: list[int] | None = None, js: list | None = None, xs2: list[np.ndarray] | None = None, xs3: tuple | None = None, bins: dict | None = None) -> tuple:
+    if bins is not None:
+        nb = bins["v"][0].shape[1]
+        BB = {k: np.zeros((bs, nb, CROP), np.float16) for k in ("v", "x")}
+        FF = {k: np.zeros((bs, nb), np.float32) for k in ("v", "x")}
     X = np.zeros((bs, T.D_Y + 1, CROP), np.float32)
     X2 = np.zeros((bs, T.D_Y + 1, CROP), np.float32)
     X3 = np.zeros((bs, T.D_Y + 1, CROP), np.float32)
@@ -227,8 +250,13 @@ def batch(ys: list[np.ndarray], bs: int, rng: random.Random, lab: list[int] | No
             X2[i, :, :n] = xs2[j][:, s:s + n]
         if x3 is not None:
             X3[i, :, :n] = x3[:, s:s + n]
+        if bins is not None:
+            for k in ("v", "x"):
+                BB[k][i, :, :n] = np.asarray(bins[k][j][s:s + n]).T
+                FF[k][i] = bins["f" + k][j]
     out = (torch.from_numpy(X), torch.from_numpy(M), torch.from_numpy(S))
-    return out + ((torch.from_numpy(X2),) if xs2 is not None else ()) + ((torch.from_numpy(X3),) if xs3 is not None else ())
+    out = out + ((torch.from_numpy(X2),) if xs2 is not None else ()) + ((torch.from_numpy(X3),) if xs3 is not None else ())
+    return out + (({k: torch.from_numpy(BB[k]) for k in BB} | {"f" + k: torch.from_numpy(FF[k]) for k in FF},) if bins is not None else ())
 
 
 def load_x(names: list[str], root: Path = XFEAT, suffix: str = "") -> list[np.ndarray]:
@@ -299,6 +327,80 @@ def eq_basis() -> np.ndarray:
     _, dct = PA._np_consts()
     m = np.linspace(0.0, 1.0, dct.shape[0])
     return np.stack([dct[:25] @ np.cos(np.pi * j * m) for j in (2, 3, 4)]).astype(np.float32)
+
+
+class BinStore:
+    """段 P165: 門と同じ SEP.Front の升の特徴(data/snv_p_bins_<版>・snv_p157_bins.py)。get(鍵) = ([フレーム, nb] の f16・発話の 10 百分位の床)。"""
+
+    def __init__(self, ver: str) -> None:
+        d = ROOT / f"data/snv_p_bins_{ver}"
+        ix = json.loads((d / "index.json").read_text())
+        self.ver, self.nb, self.utts = ver, int(ix["nb"]), ix["utts"]
+        self.mu, self.sd = np.asarray(ix["mu"], np.float32), np.asarray(ix["sd"], np.float32)
+        self.mm = np.memmap(d / "front.f16", dtype=np.float16, mode="r", shape=(ix["frames"], self.nb))
+        self.fl = np.load(d / "floor.npy").astype(np.float32)
+
+    def get(self, key: str) -> tuple[np.ndarray, np.ndarray]:
+        o, n, k = self.utts[key]
+        return self.mm[o:o + n], self.fl[k]
+
+    def rows(self, key: str, fl: np.ndarray, n: int) -> np.ndarray:
+        b = np.asarray(self.get(key)[0], np.float32).T
+        assert b.shape[1] == n, ("升の特徴と特徴のフレームの数", key, b.shape, n)
+        return np.concatenate([b, np.repeat(fl[:, None], n, 1)], 0).astype(np.float32)
+
+
+def keys_of(names: list[str]) -> list[str]:
+    return [f"{k}/{v}/{p.stem}" for v in names for k, pat in (("e1", "t*.npz"), ("e1nv", "*.npz")) for p in sorted((T.FEAT / k / v).glob(pat))]
+
+
+def spk_floor(store: BinStore, v: str) -> np.ndarray:
+    return np.mean([store.get(f"e1/{v}/{p.stem}")[1] for p in sorted((T.FEAT / "e1" / v).glob("t*.npz"))], 0).astype(np.float32)
+
+
+def bins_aug_mats() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """段 P165: 包絡の乱し(warp_env の f → f / α と傾き)を升の特徴に移す。帯の中心の周波数の上で線形に補間し(端は止める)、帯の幅の log(Σ重み)/4 を外した密度の上で動かす。
+    2048 点の窓の線形 64 本と mel 160 帯は 1 本の軸・512 点の窓の mel 32 帯は別の軸。傾き = 包絡の傾き(自然対数の振幅・y の mel の軸の上で −0.5〜0.5)の 1/2(升は log(P)/4 = log|X|/2)。
+    返す W [33, nb, nb]・c [33, nb](b_w = W b + c)・tv [nb]。"""
+    import snv_p0c_anchor as A
+    import train_snv_sep as SEP
+    mel = lambda f: 2595.0 * np.log10(1.0 + f / 700.0)
+    imel = lambda m: 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+    f1 = np.concatenate([np.arange(1, SEP.N_LIN + 1) * SEP.SR / SEP.NFFT, imel(np.linspace(mel(SEP.LIN_HZ), mel(SEP.SR / 2), SEP.N_MEL + 2))[1:-1]])
+    f2 = imel(np.linspace(mel(SEP.MEL2_LO), mel(SEP.SR / 2), SEP.N_MEL2 + 2))[1:-1]
+    assert np.all(np.diff(f1) > 0) and np.all(np.diff(f2) > 0) and len(f1) + len(f2) == SEP.D_IN
+    fr = SEP.Front()
+    o = np.concatenate([np.log(fr.fb.sum(0).double().numpy()), np.log(fr.fb2.sum(0).double().numpy())]) / 4.0
+
+    def im(f: np.ndarray, alpha: float) -> np.ndarray:
+        idx = np.interp(f / alpha, f, np.arange(len(f)))
+        i0 = np.clip(np.floor(idx).astype(int), 0, len(f) - 2)
+        w = idx - i0
+        W = np.zeros((len(f), len(f)))
+        W[np.arange(len(f)), i0] = 1.0 - w
+        W[np.arange(len(f)), i0 + 1] += w
+        return W
+
+    Ws, cs = [], []
+    for al in ALPHAS:
+        W = np.zeros((SEP.D_IN, SEP.D_IN))
+        W[: len(f1), : len(f1)], W[len(f1):, len(f1):] = im(f1, float(al)), im(f2, float(al))
+        Ws.append(W), cs.append(o - W @ o)
+    fy = A.mel_hz()
+    tv = 0.5 * np.interp(np.concatenate([f1, f2]), fy, np.linspace(-0.5, 0.5, len(fy)))
+    return np.stack(Ws).astype(np.float32), np.stack(cs).astype(np.float32), tv.astype(np.float32)
+
+
+def draw_fx(B: int, n_alpha: int, g: torch.Generator, dev: str) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.randint(0, n_alpha, (B,), generator=g, device=dev), (torch.rand(B, generator=g, device=dev) * 2 - 1) * TILT
+
+
+def augment_bins(b: torch.Tensor, fl: torch.Tensor, Wb: torch.Tensor, cb: torch.Tensor, tvb: torch.Tensor, fx: tuple) -> torch.Tensor:
+    ia, tau = fx
+    add = cb[ia] + tau[:, None] * tvb[None]
+    bw = torch.einsum("bij,bjt->bit", Wb[ia], b) + add[..., None]
+    fw = torch.einsum("bij,bj->bi", Wb[ia], fl) + add
+    return torch.cat([bw, fw[..., None].expand(-1, -1, b.shape[-1])], 1)
 
 
 def augment(yv: torch.Tensor, Ms: torch.Tensor, tv: torch.Tensor, g: torch.Generator, eqb: torch.Tensor | None = None, eq: float = 0.0, fixed: tuple | None = None) -> torch.Tensor:
@@ -431,6 +533,7 @@ def main() -> int:
     ap.add_argument("--ctc", type=float, default=0.0)
     ap.add_argument("--jview", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--bins", action="store_true")
     ap.add_argument("--jshape", default="results/snv_p85/jitter_shape.json")
     ap.add_argument("--phones", default="results/snv_p81/phones.json")
     a = ap.parse_args()
@@ -443,6 +546,7 @@ def main() -> int:
     assert not a.xview or (a.aug and not a.white and a.inv == 0), "--xview は --aug と組む(--white・--inv とは組まない)"
     assert not a.rview or a.xview, "--rview は --xview と組む"
     assert not a.dview or a.xview, "--dview は --xview と組む"
+    assert not a.bins or (a.xview and not (a.dview or a.rview or a.jview or a.white or a.inv or a.spk or a.pair or a.ctc or a.init or a.vsel)), "--bins は --aug --xview だけと組む"
     unit_test()
     split = json.loads((ROOT / "results/snv_p1_n/split.json").read_text())
     tr = split["train"][:40] if a.smoke else split["train"][:: a.subset]
@@ -460,6 +564,16 @@ def main() -> int:
     if xr is not None:
         assert all(len(q) == len(xs) and max(abs(p.shape[1] - r.shape[1]) for p, r in zip(xs, q)) <= 2 for q in xr), "本物の非音声の音源を足した版の発話が元と揃っていない"
         print("rview", a.rdir, "utts", len(xr[0]), "× 版 2", flush=True)
+    bins = None
+    if a.bins:
+        t1 = time.time()
+        sv, sx = BinStore("v"), BinStore("x16")
+        ks, li = keys_of(tr), {v: i for i, v in enumerate(tr)}
+        assert len(ks) == len(xs) and [li[k.split("/")[1]] for k in ks] == lab, "升の特徴の鍵が load の順と合わない"
+        fv, fx_ = {v: spk_floor(sv, v) for v in tr}, {v: spk_floor(sx, v) for v in tr}
+        bins = {"v": [sv.get(k)[0] for k in ks], "x": [sx.get(k)[0] for k in ks], "fv": [fv[k.split("/")[1]] for k in ks], "fx": [fx_[k.split("/")[1]] for k in ks]}
+        assert all(b.shape[0] == x.shape[1] for b, x in zip(bins["v"], xs)) and all(b.shape[0] == x.shape[1] for b, x in zip(bins["x"], xx)), "升の特徴と特徴のフレームの数が違う"
+        print("bins: 升の特徴(きれいな声 v・版 x16)・nb", sv.nb, "発話", len(ks), "床 = 声ごとの普通の発話の 10 百分位の平均", f"{time.time() - t1:.0f}s", flush=True)
     dd = load_d(tr) if a.dview else None
     if dd is not None:
         print("dview utts", len(dd[0]), "組", len(dd[1]), flush=True)
@@ -496,7 +610,20 @@ def main() -> int:
     accj: list = []
     if a.seed is not None:
         torch.manual_seed(a.seed)
-    m = CPC().to(dev)
+    m = CPC(sv.nb if a.bins else 0).to(dev)
+    if a.bins:
+        m.eb.reset_parameters()
+        m.bmu.copy_(torch.from_numpy(sv.mu)), m.bsd.copy_(torch.from_numpy(sv.sd))
+        Wb, cb, tvb = (torch.from_numpy(q).to(dev) for q in bins_aug_mats())
+        bcat = lambda b, f: torch.cat([b, f[..., None].expand(-1, -1, b.shape[-1])], 1)
+        i1 = int(np.argmin(np.abs(ALPHAS - 1.0)))
+        b0 = torch.from_numpy(np.asarray(bins["v"][0][:300], np.float32).T)[None].to(dev)
+        f0_ = torch.from_numpy(bins["fv"][0])[None].to(dev)
+        assert torch.allclose(augment_bins(b0, f0_, Wb, cb, tvb, (torch.tensor([i1], device=dev), torch.zeros(1, device=dev))), bcat(b0, f0_), atol=1e-5), "α = 1・傾き 0 の升の乱しが恒等でない"
+        cen = lambda q: float((torch.arange(q.shape[1], device=dev, dtype=torch.float32)[None, :, None] * q.exp()).sum() / q.exp().sum())
+        up = augment_bins(b0, f0_, Wb, cb, tvb, (torch.tensor([len(ALPHAS) - 1], device=dev), torch.zeros(1, device=dev)))[:, :224]
+        assert cen(up) > cen(b0[:, :224]), "α > 1 の升の乱しが帯の重心を上げない(包絡の乱しと向きが逆)"
+        print("bins: 升の乱しの確かめ ok(α = 1・傾き 0 で恒等・α 1.25 で帯の重心が上がる)", flush=True)
     if a.init:
         st0 = torch.load(ROOT / a.init, map_location="cpu", weights_only=False)
         m.load_state_dict(st0["cpc"])
@@ -514,8 +641,10 @@ def main() -> int:
     t0 = time.time()
     for step in range(1, steps + 1):
         jb: list = []
-        bt = batch(xs, a.bs, rng, lab, jb, xx, xr)
+        bt = batch(xs, a.bs, rng, lab, jb, xx, xr, bins)
         X, M, S = bt[0].to(dev), bt[1].to(dev), bt[2].to(dev)
+        if a.bins:
+            bb = {k: q.to(dev).float() for k, q in bt[-1].items()}
         li = torch.zeros((), device=dev)
         if wh is not None:
             picks = [rng.sample([k for k in norm_of[sp] if k != j], N_ENR) for sp, j in zip(S.tolist(), jb)]
@@ -541,10 +670,17 @@ def main() -> int:
             la, accs = info_nce(zw, white_apply(pca_, sca), M, wh.W, g)
             loss = 0.5 * (l0 + la)
         else:
-            z, c = m.encode(x_torch(X, sig_t))
+            z, c = m.encode(x_torch(X, sig_t), bcat(bb["v"], bb["fv"]) if a.bins else None)
             loss, accs = info_nce(z, c, M, m.W, g)
         if wh is not None:
             pass
+        elif a.bins:
+            f1, f2 = draw_fx(X.shape[0], len(Ms), g, dev), draw_fx(X.shape[0], len(Ms), g, dev)
+            _, ca = m.encode(x_torch(augment(X, Ms, tv, g, fixed=f1), sig_t), augment_bins(bb["v"], bb["fv"], Wb, cb, tvb, f1))
+            la, accs = info_nce(z, ca, M, m.W, g)
+            _, cx = m.encode(x_torch(augment(bt[3].to(dev), Ms, tv, g, fixed=f2), sig_t), augment_bins(bb["x"], bb["fx"], Wb, cb, tvb, f2))
+            lx, accx = info_nce(z, cx, M, m.W, g)
+            loss = (loss + la + lx) / 3
         elif a.inv > 0:
             _, c1 = m.encode(x_torch(augment(X, Ms, tv, g, eqb, a.eq), sig_t))
             _, c2 = m.encode(x_torch(augment(X, Ms, tv, g, eqb, a.eq), sig_t))

@@ -1,0 +1,10 @@
+# 2026-12-07T07:31:10Z 段 P152 の煙の走行と段 P151 のキャッシュの探り(走行中の学習なしを ps で確認)
+results/snv_p152_smoke/last.pt
+results/snv_p152_smoke/log.json
+results/diag_p151_px1a/scache_probe/meta_k144.json
+2026-12-07T10:57:17Z results/snv_p153_smoke (段 P153 の動作確認・200 歩・train_snv_p153_mask.py --smoke・ログ results/snv_p153_smoke.log は残す)
+2026-12-07T16:19:40Z results/snv_p154e_k_smoke (smoke・1 回目の速さの測り)
+2026-12-07T16:22:52Z results/snv_p154e_k_smoke (smoke・2 回目・スレッド 4 の速さの測り)
+2026-12-07T16:29:50Z results/snv_p154{a,b}_k(500 歩で止めた・3 本立てに組み直すため)
+2026-12-07T20:36:45Z results/snv_p155e_c_smoke (smoke・P155 の自己の道の鎖の版の動作確認)
+2026-12-07T23:03:24Z results/snv_p156a_c_smoke（段 P156 の煙・200 歩・train_cpc の動作確認のみ）
